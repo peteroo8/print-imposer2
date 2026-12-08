@@ -114,16 +114,32 @@ v = ClientPage(None)
 v.resize(1100, 700)
 v.open_file(SPONGE)
 check(v.doc.kind is None, '没有制版页时不该凭空套一个盒型')
-check(v._model is None and v.stack3d.currentIndex() == 1,
-      '客户刀版没压痕时，3D 区应显示说明而不是硬折出来的模型')
+# 12-08 改：折不起来不再显示占位文字，而是给「平摊刀版 + 图案」（一定是对的），
+# 折叠滑杆锁死。原先那张「硬折出来的模型」是错的，已经不允许出现。
+check(v._model is not None and v._flat and v._model.get('fixed_fold') == 0.0,
+      '折不起来时应显示平摊刀版（flat 模型），实际 model=%s' % bool(v._model))
+check(len(v.preview._faces) >= 1 and v.preview._art_img is not None,
+      '平摊图应铺上图案')
+check(not v.sld_fold.isEnabled(), '平摊图的折叠滑杆必须锁死')
+check('压痕' in v.info.text(), '信息区应说明缺压痕（实际：%s）' % v.info.text()[:60])
+print('[PASS] 折不起来：平摊 %d 个面，滑杆锁死，信息区说明缺压痕'
+      % len(v.preview._faces))
+
 v.doc.use_kind('sidetuck', 200, 150, 45)
 v._sync_kind_widgets()
 v._rebuild()
-check(v._model is not None and v.preview._art_img is not None,
-      '3D 应建出模型并贴上纹理')
+check(v._model is not None, '3D 应建出盒型模型')
+fit_ok, fit_pct, fit_why = v.doc.art_fit(v.doc.die_for_view())
+if fit_ok:
+    check(v.preview._art_img is not None, '比例对得上时应贴图')
+    tag = '贴图'
+else:
+    # 关键回归：图案和刀版不是同一套展开图时，宁可只显示结构，也不能贴出一张错位的图
+    check(v.preview._art_img is None and v._art_skip,
+          '比例差 %d%% 时不该硬贴图案（会把各面的图错开）' % fit_pct)
+    tag = '不贴图（差 %d%%）' % fit_pct
 check(v.stack3d.currentIndex() == 0, '有模型时应显示 3D 视图而不是占位文字')
-print('[PASS] 3D：%d 个面，纹理 %dx%d px'
-      % (len(v.preview._faces), v.preview._art_img.width(), v.preview._art_img.height()))
+print('[PASS] 3D 套盒型：%d 个面，%s' % (len(v.preview._faces), tag))
 
 # ── 6. 展开图是整页，不是裁过的一块 ──────────────────
 check(v.flat._pix is not None, '展开图没有位图')

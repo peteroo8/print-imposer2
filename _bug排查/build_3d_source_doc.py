@@ -39,6 +39,15 @@ SECTIONS = [
         parts=None,
     ),
     dict(
+        path='core/triangulate.py',
+        title='core/triangulate.py',
+        tag='三角化',
+        desc='耳切法：把一块面板拆成三角形，贴图时逐片做仿射。'
+             '不能用「质心扇形」——纸盒的 L 形面板（飞机盒顶盖）是凹的，'
+             '扇形会跨过凹口，多边形里留出一小块没三角形覆盖，贴图案就露底色。',
+        parts=None,
+    ),
+    dict(
         path='ui/client_page.py',
         title='ui/client_page.py（3D 部分）',
         tag='接线',

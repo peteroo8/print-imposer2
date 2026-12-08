@@ -21,6 +21,7 @@
 - `kind/L/W/H`：套一个盒型库里的结构。客户的稿子没有折线时，只能靠它给
   一个几何正确的盒子，把图案贴上去看效果——这是 3D 能出图的兜底。
 """
+import math
 import os
 import re
 
@@ -29,6 +30,7 @@ from PIL import Image
 from core import pdfart
 from core.ai_import import import_dieline, page_list
 from core.dieline import box, LINE_CREASE, KIND_NAMES
+from core import die_extract
 
 MAX_PX = 6000
 IMAGE_EXT = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')
@@ -59,6 +61,7 @@ class ClientDoc(object):
         self.page = 0
         self.art = None          # 整页彩稿（core.pdfart.Art），不上不裁
         self.die = None          # 客户刀版（可能为 None：稿子里没刀线层）
+        self.die_source = ''     # 'dao'（专色层）/ 'vector'（稿件里的描边）/ 'raster'（图案轮廓）
         self.spots = []
         self.notes = []          # 给用户看的说明（不抛异常，全部落在这里）
         self.problem = ''        # 打不开时的一句话
@@ -68,6 +71,7 @@ class ClientDoc(object):
         self.L = self.W = self.H = 0.0
         self.fit = FIT_STRETCH
         self.region = None       # 贴到盒子上的那一块（页面 mm）；None = 整页
+        self._fold_cache = None
 
     @property
     def loaded(self):
@@ -89,7 +93,13 @@ class ClientDoc(object):
         if self.is_image:
             return '图片 · %d×%d px' % (self.art.image.width, self.art.image.height) \
                 if self.art is not None else '图片'
-        tail = '含刀线 %d 段' % p['segments'] if p['has_die'] else '无刀线层'
+        if i == self.page and self.die is not None:
+            # 当前页可能刚从彩稿里认出刀线（专色层那套列表里还是不认识的）
+            tail = '刀线 %d 段%s' % (len(self.die.segments),
+                                   '（自动识别）' if self.die_source in ('vector', 'raster')
+                                   else '')
+        else:
+            tail = '含刀线 %d 段' % p['segments'] if p['has_die'] else '无专色刀线层'
         return '第 %d/%d 页 · %g×%g mm · %s' % (p['index'] + 1, len(self.pages),
                                                 p['w'], p['h'], tail)
 
@@ -170,6 +180,8 @@ class ClientDoc(object):
         self.notes = [n for n in self.notes if '读不出来' in n or '接近 0' in n]
         self.art = None
         self.die = None
+        self.die_source = ''
+        self._fold_cache = None
         self.spots = []
         self.problem = ''
 
@@ -184,6 +196,23 @@ class ClientDoc(object):
             except Exception as e:
                 self.notes.append('这一页的刀线层解析失败（%s），只显示彩稿。' % _short(e))
                 self.die = None
+            if self.die is not None:
+                self.die_source = 'dao'
+        # 没有 dao / Die cut 专色层：从稿子本身找刀线。
+        # 客户稿十有八九没有专色层，但很多设计师会把刀线当普通描边画在图案上，
+        # 或者干脆只有满版色块——两条路都在 core.die_extract 里。
+        if self.die is None and self.art is not None and not self.is_image:
+            try:
+                r = die_extract.extract(self.path, page=i, art=self.art)
+            except Exception as e:
+                r = {'ok': False, 'why': '自动识别出错：%s' % _short(e)}
+            if r.get('ok'):
+                self.die = r['die']
+                self.die_source = r.get('source') or ''
+                self.notes.extend(r.get('notes') or [])
+            else:
+                self.notes.append('这一页没有刀线，自动识别也没找到（%s）。'
+                                  '可以只在左边套一个盒型看结构。' % (r.get('why') or ''))
         if self.die is not None:
             self.spots = list(self.die.params.get('die_spots') or [])
             self._check_page_box()
@@ -255,6 +284,31 @@ class ClientDoc(object):
     def clear_kind(self):
         self.kind = None
         self.L = self.W = self.H = 0.0
+
+    def reedetect_die(self):
+        """重新从彩稿里找刀线（不换页，也不管刚才找到的是什么）。
+
+        「客户稿里明明画着刀线，软件却说没有」是 12-08 报的问题：那些线不是专色，
+        是普通描边，按专色名永远找不到。这条路径专门用来重试。
+        """
+        if self.art is None or not self.path or self.is_image:
+            return False, '这一页没有可识别的彩稿'
+        try:
+            r = die_extract.extract(self.path, page=self.page, art=self.art)
+        except Exception as e:
+            return False, '识别出错：%s' % _short(e)
+        if not r.get('ok'):
+            return False, r.get('why') or '没找到刀线'
+        self.die = r['die']
+        self.die_source = r.get('source') or ''
+        self._fold_cache = None
+        self.notes = [x for x in self.notes
+                      if not x.startswith(('刀线：', '压痕 ', '另有 ', '这一页没有刀线'))]
+        self.notes.extend(r.get('notes') or [])
+        self.region = self.auto_region()
+        return True, '识别到 %d 段刀线（%s）' % (
+            len(self.die.segments),
+            '稿件里画好的描边' if self.die_source == 'vector' else '按图案外轮廓反推')
 
     # ── 贴图范围（把「哪一块设计」贴到盒子上）──────────
     def set_region(self, x, y, w, h):
@@ -388,15 +442,77 @@ class ClientDoc(object):
             return 0
         return sum(1 for s in self.die.segments if s.kind == LINE_CREASE)
 
+    def fold_probe(self):
+        """这份刀版能不能真折。返回 dict(ok, why, panels, parts)。
+
+        「有压痕」不等于「折得起来」：压痕可能没接在刀线上、可能只覆盖一角。
+        真正的判据是切成面板之后——面板够多、纸件够少、纸面几乎全用上。
+        2026-12-08 的「桃酥」稿（只有外轮廓 + 2 条锁底斜线）就是这样：压痕有 15 段，
+        但切出 4 张纸、只有 2 个铰链，折起来是一堆平板，不是盒子。
+        """
+        key = id(self.die)
+        if getattr(self, '_fold_cache', None) and self._fold_cache[0] == key:
+            return self._fold_cache[1]
+        from core import fold3d
+        res = {'ok': False, 'why': '', 'panels': 0, 'parts': 0}
+        if self.die is None:
+            res['why'] = '没有刀线'
+        elif self.die_creases < 3:
+            res['why'] = '刀线里没有压痕线（只有外轮廓），折不起来'
+        else:
+            try:
+                pan = fold3d.build_panels(self.die.segments)
+                comps = fold3d.components(pan)
+                total = sum(pan.area) or 1.0
+                kept = sum(pan.area[i] for g in comps for i in g)
+                res.update(panels=len(pan), parts=len(comps))
+                if len(pan) < 5:
+                    res['why'] = '压痕没把刀版切成面板（只切出 %d 块）' % len(pan)
+                elif len(comps) > 2:
+                    res['why'] = ('压痕不连贯，切成了 %d 张独立的纸（不是一只盒子）'
+                                  % len(comps))
+                elif kept / total < 0.90:
+                    res['why'] = '有 %.0f%% 的纸面归不到任何面板' % (100 * (1 - kept / total))
+                elif max(pan.area) / total > 0.75:
+                    res['why'] = '一半以上的纸面连成一大块，折起来是张平板'
+                else:
+                    res['ok'] = True
+            except Exception as e:
+                res['why'] = '切面板出错：%s' % e
+        self._fold_cache = (key, res)
+        return res
+
     @property
     def can_fold_die(self):
-        """客户刀版能不能真折：至少要有一条压痕。
+        """客户刀版能不能真折（见 fold_probe：不看压痕条数，看切出来的面板）。"""
+        return self.fold_probe()['ok']
 
-        实测客户稿（海绵擦 / LIKA / jasmine / 水清医疗）的 dao 层全是纯外轮廓，
-        一条压痕都没有——不是我们解析漏了，是原稿就没画。所以这里不装作能折，
-        折不了就走「套盒型」。
+    def art_fit(self, die):
+        """图案和刀版对不对得上。返回 (ok, 差多少个百分点, 说明)。
+
+        「整页图案压进刀版」只有在两者是同一套展开图时才成立。客户稿 947×418mm
+        被压进飞机盒 366×335mm 的刀版时，横向压到 39%，每个面都取到别人的图案——
+        用户看到的就是「图错了」。这里算一下长宽比差多少，差太多就别硬贴。
         """
-        return self.die_creases >= 3
+        if die is None or self.art is None:
+            return False, 0.0, ''
+        x, y, w, h = die.bounds
+        if w <= 1 or h <= 1:
+            return False, 0.0, ''
+        src = self.region if self.region is not None else (self.art.x, self.art.y,
+                                                           self.art.w, self.art.h)
+        aw, ah = float(src[2]), float(src[3])
+        if aw <= 1 or ah <= 1:
+            return False, 0.0, ''
+        ra, rd = aw / ah, w / h
+        diff = abs(math.log(ra / rd)) if ra > 0 and rd > 0 else 9.0
+        pct = (math.exp(diff) - 1.0) * 100.0
+        ok = pct <= 12.0
+        why = ''
+        if not ok:
+            why = ('图案 %.0f×%.0fmm（%0.2f:1）和这个盒型刀版 %.0f×%.0fmm（%0.2f:1）'
+                   '不是同一套展开图，硬贴会各面对不上' % (aw, ah, ra, w, h, rd))
+        return ok, pct, why
 
     def die_for_view(self):
         """3D 用哪份几何：套了盒型就用盒型，否则用客户刀版（可折时）。"""
@@ -455,10 +571,12 @@ class ClientDoc(object):
                         % (self.art.image.width, self.art.image.height, self.art.dpi))
         if self.die is not None:
             bits.append('刀线 %d 段' % len(self.die.segments))
+            if self.die_source in ('vector', 'raster'):
+                bits.append('自动识别')
             if self.die_creases:
                 bits.append('压痕 %d 条' % self.die_creases)
         elif not self.is_image:
-            bits.append('没有刀线层')
+            bits.append('没有刀线')
         return '　·　'.join(bits)
 
     def hints(self):
@@ -480,11 +598,13 @@ class ClientDoc(object):
                        '盒子结构按这个盒型算，不是客户刀版折出来的。'
                        % (KIND_NAMES.get(self.kind, self.kind), self.L, self.W, self.H))
             if self.die is not None and not self.can_fold_die:
-                out.append('客户刀版里没有压痕线（只有外轮廓），原样折不起来，'
-                           '所以用盒型代替结构、图案照客户稿贴。')
+                out.append('客户刀版里没有完整的压痕线（%s），原样折不起来，'
+                           '所以用盒型代替结构。' % (self.fold_probe().get('why') or ''))
         elif self.die is not None and not self.can_fold_die:
-            out.append('客户的刀版只有外轮廓、没有压痕线，3D 折不起来。'
-                       '想从任意角度看，就在左边套一个盒型（尺寸可改）。')
+            out.append('这份刀版折不起来：%s。3D 现在显示的是平摊图（图案与刀版 1:1），'
+                       '想看立体请在左边套一个盒型。'
+                       % (self.fold_probe().get('why') or '压痕不全'))
         elif self.die is None and not self.is_image:
-            out.append('这一页没有刀线层：下面是整页彩稿，3D 请在左边选一个盒型。')
+            out.append('这一页没有刀线，自动识别也没找到：下面是整页彩稿，'
+                       '3D 请在左边选一个盒型。')
         return out

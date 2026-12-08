@@ -25,6 +25,14 @@ def _opname(op):
     return op.decode('latin-1') if isinstance(op, bytes) else str(op)
 
 
+def _is_num(v):
+    try:
+        float(_opname(v))
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 def _is_die(name):
     n = (name or '').lower()
     return any(k in n for k in DIE_WORDS)
@@ -47,13 +55,21 @@ def _sep_name(cs):
 
 
 class _Extractor:
-    def __init__(self, reader):
+    def __init__(self, reader, keep_all=False):
         self.reader = reader
         self.segs = []
         self.spots = set()
         self.ctm = [1, 0, 0, 1, 0, 0]
         self.dash = False          # 当前是否虚线：PDF 里压痕普遍用虚线画
         self.widths = set()        # 出现过的线宽（pt），只用于给用户提示
+        # keep_all=True 时把所有「描边」路径（不分颜色）也收一份，
+        # 给 core.die_extract 用：客户稿常把刀线当普通描边画在图案上，
+        # 没有专色层可认，只能按线宽/线色/几何反推。
+        self.keep_all = bool(keep_all)
+        self.all = []              # [(颜色键, 线宽pt, 虚线, [(x1,y1,x2,y2)...])]
+        self._allpend = []         # 还没画完的子路径
+        self._cs = ''              # 当前颜色空间名（ICCBased 专色名也在这里）
+        self._col = ()             # 当前颜色分量
 
     def _mul(self, m1, m2):
         a, b, c, d, e, f = m1
@@ -111,27 +127,45 @@ class _Extractor:
                 return LINE_CREASE
             return LINE_CUT
 
-        def flush():
+        def _xform(seq):
+            out = []
+            for p1, p2 in seq:
+                X1, Y1 = self._apply(*p1)
+                X2, Y2 = self._apply(*p2)
+                if abs(X2 - X1) < 1e-9 and abs(Y2 - Y1) < 1e-9:
+                    continue
+                out.append((X1, Y1, X2, Y2))
+            return out
+
+        def flush(op=''):
             nonlocal path, sub
             kind = die_kind()
             if kind:
-                for p1, p2 in path:
-                    X1, Y1 = self._apply(*p1)
-                    X2, Y2 = self._apply(*p2)
-                    # `m` 会先塞一个 (起点,起点) 的退化段，零长线留着只会稀释统计
-                    if abs(X2 - X1) < 1e-9 and abs(Y2 - Y1) < 1e-9:
-                        continue
+                for X1, Y1, X2, Y2 in _xform(path):
                     self.segs.append((X1, Y1, X2, Y2, kind))
+            if self.keep_all:
+                rec = _xform(path)
+                if op in ('S', 's', 'B', 'b', 'B*', 'b*'):
+                    # 一条 path 可以有好几个子路径（m...l...m...l...S），
+                    # 前面那些子路径已经在自述时攒进 _allpend，这里合并成一条
+                    rec = self._allpend + rec
+                    if rec:
+                        self.all.append(((self._cs, self._col), cur_w, self.dash, rec))
+                    self._allpend = []
+                elif op == '':
+                    self._allpend.extend(rec)       # 还有子路径没画完
+                else:
+                    self._allpend = []              # 填充/n：不是描边，丢掉
             path, sub = [], None
 
         for operands, operator in ops:
             o = _opname(operator)
             try:
                 if o == 'q':
-                    stack.append((self.ctm, cur, cur_w))
+                    stack.append((self.ctm, cur, cur_w, self._cs, self._col))
                 elif o == 'Q':
                     if stack:
-                        self.ctm, cur, cur_w = stack.pop()
+                        self.ctm, cur, cur_w, self._cs, self._col = stack.pop()
                 elif o == 'd' and len(operands) == 2:
                     arr = operands[0]
                     try:
@@ -148,11 +182,14 @@ class _Extractor:
                     self.ctm = self._mul(self.ctm, [float(x) for x in operands])
                 elif o in ('cs', 'CS') and len(operands) == 1:
                     nm = _opname(operands[0]).lstrip('/')
+                    self._cs, self._col = nm, ()
                     sn = cs_map.get(nm)
                     if sn:
                         cur = ('spot', sn)
                         self.spots.add(sn)
                 elif o in ('scn', 'SCN') and operands:
+                    self._col = tuple(round(float(_opname(v)), 4)
+                                      for v in operands if _is_num(v))
                     nm = _opname(operands[-1]).lstrip('/')
                     try:
                         float(nm)       # 数值 tint，颜色空间已由 cs/CS 决定
@@ -162,11 +199,15 @@ class _Extractor:
                             cur = ('spot', sn)
                             self.spots.add(sn)
                 elif o == 'k' and len(operands) == 4:
+                    self._col = ('cmyk',) + tuple(round(float(x), 3) for x in operands)
                     cur = ('cmyk', tuple(round(float(x), 3) for x in operands))
                 elif o == 'g' and len(operands) == 1:
+                    self._col = ('gray', round(float(operands[0]), 3))
                     cur = ('gray', round(float(operands[0]), 3))
+                elif o in ('rg', 'RG') and len(operands) == 3:
+                    self._col = ('rgb',) + tuple(round(float(x), 3) for x in operands)
                 elif o == 'm' and len(operands) == 2:
-                    flush()
+                    flush('')
                     sub = (float(operands[0]), float(operands[1]))
                     path.append((sub, sub))
                 elif o == 'l' and len(operands) == 2 and sub is not None:
@@ -186,9 +227,9 @@ class _Extractor:
                         path.append((path[-1][1], sub))
                     sub = None
                 elif o in ('S', 's', 'f', 'F', 'f*', 'B', 'b', 'n', 'W', 'W*'):
-                    flush()
+                    flush(o)
                 elif o == 'Do' and len(operands) == 1:
-                    flush()
+                    flush('')
                     xn = _opname(operands[0]).lstrip('/')
                     try:
                         xo = xobjs[xn].get_object()

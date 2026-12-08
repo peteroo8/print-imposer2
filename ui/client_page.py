@@ -26,7 +26,8 @@ from core.clientdoc import ClientDoc, IMAGE_EXT
 from core.dieline import KIND_LIST, KIND_NAMES, LINE_CUT, LINE_CREASE, LINE_GLUE
 from ui import theme
 from ui.canvas import qpixmap_from_pil
-from ui.preview3d import BoxPreview, build_model, build_model_from_dieline
+from ui.preview3d import (BoxPreview, build_model, build_model_from_dieline,
+                          build_flat_model)
 
 COLORS = {LINE_CUT: '#1d2129', LINE_CREASE: '#2f7fd1', LINE_GLUE: '#d0392b'}
 FLAT_MAX_PX = 2400          # 展开图显示用的位图上限：再大只是吃内存
@@ -273,6 +274,11 @@ class ClientPage(QWidget):
         self.cb_page.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.cb_page.currentIndexChanged.connect(self._on_page)
         fl.addWidget(self.cb_page)
+        self.btn_redie = QPushButton('重新识别刀线')
+        self.btn_redie.setToolTip('从这一页重新找刀线：先认稿件里画好的描边（原文件几何），\n'
+                                  '找不到就按图案外轮廓反推。')
+        self.btn_redie.clicked.connect(self.redetect)
+        fl.addWidget(self.btn_redie)
         lv.addWidget(g_file)
 
         g_box = QGroupBox('3D 用的盒型')
@@ -498,6 +504,17 @@ class ClientPage(QWidget):
         self._fill_pages()
         self._refresh_all()
 
+    def redetect(self):
+        """换个思路再认一次刀线（客户稿的线有时藏在图形组合里）。"""
+        d = self.doc
+        if not d.path or d.art is None or d.is_image:
+            self.status_hint('先打开一页 PDF / AI 稿，图片没有可识别的矢量')
+            return False
+        ok, msg = d.reedetect_die()
+        self._refresh_all()
+        self.status_hint(msg if ok else ('没认出来：' + msg))
+        return ok
+
     # ── 盒型 ────────────────────────────────────────
     def _sync_kind_widgets(self):
         """把 doc 的盒型/尺寸回填到控件（不触发重算）。"""
@@ -568,17 +585,40 @@ class ClientPage(QWidget):
     # ── 3D ─────────────────────────────────────────
     def _rebuild(self):
         d = self.doc
-        die = d.die_for_view()
         model = None
-        if die is not None:
-            if d.kind:
-                model = build_model(d.kind, d.L, d.W, d.H)
-            else:
+        art = None
+        self._art_skip = ''
+        self._flat = False
+        if d.kind:
+            model = build_model(d.kind, d.L, d.W, d.H)
+            if not model.get('faces'):
+                model = None
+            if model is not None and self.chk_art.isChecked():
+                # 「整页图案压进刀版」只有两边是同一套展开图时才成立。
+                # 不是的话每个面都会取到别人的图案——用户看到的就是「图错了」。
+                ok, pct, why = d.art_fit(d.die_for_view())
+                if ok:
+                    art = d.art_for(d.die_for_view())
+                elif d.die is not None:
+                    self._art_skip = why
+                else:
+                    # 稿子里没有刀线可参照，只能按整页贴，标明是示意图
+                    art = d.art_for(d.die_for_view())
+                    self._art_skip = ('这一页没有刀线，图案是按整页贴上去的示意效果，'
+                                      '各面对应关系不保证')
+        elif d.die is not None:
+            probe = d.fold_probe()
+            if probe['ok']:
                 model = build_model_from_dieline(d.die)
+            else:
+                model = build_flat_model(d.die, d.art)
+                self._flat = True
+            if model and model.get('faces') and self.chk_art.isChecked():
+                art = d.art_for(d.die)
         if model is not None and not model.get('faces'):
             model = None
         self._model = model
-        self._no_art = False
+        self._no_art = bool(self._art_skip) or art is None
         if model is None:
             self.stack3d.setCurrentIndex(1)
             self.placeholder.setText(self._why_no_3d())
@@ -587,14 +627,12 @@ class ClientPage(QWidget):
         else:
             self.preview.set_model(model)
             self.stack3d.setCurrentIndex(0)
-            art = d.art_for(die) if self.chk_art.isChecked() else None
             self.preview.setArt(art)
-            self.preview.set_fold(self.sld_fold.value() / 100.0)
-            can_fold = model.get('panels') is not None
-            self._no_art = not can_fold
+            can_fold = model.get('panels') is not None and model.get('fixed_fold') is None
+            self.preview.set_fold(1.0 if can_fold else 0.0)
             self.sld_fold.setEnabled(can_fold)
             self.lbl_fold.setText('折叠 %d%%' % self.sld_fold.value()
-                                  if can_fold else '不可折叠')
+                                  if can_fold else ('平摊' if self._flat else '不可折叠'))
         self._refresh_flat()
         self._refresh_info()
         self._refresh_stats()
@@ -604,15 +642,17 @@ class ClientPage(QWidget):
         if not d.loaded:
             return ('先点左上「打开客户稿件」。\n\n'
                     '支持 PDF / AI（PDF 兼容格式）/ PNG / JPG / TIFF。\n'
-                    '稿子里有 dao / Die cut 刀线层会自动叠上，没有也能看彩稿。')
+                    '稿子里有刀线（专色层，或画在图案上的描边）会自动认出来；'
+                    '没有的话按图案轮廓反推外框。')
         if d.kind is None:
             if d.die is None:
-                return ('这一页没有刀线层，3D 没有可折的线。\n\n'
-                        '在左边「3D 用的盒型」里选一个盒子（尺寸可改），\n'
-                        '就能把这张彩稿贴到盒子上看效果。')
-            return ('客户的刀版只有外轮廓、没有压痕线（dao 层里一条折线都没有），\n'
-                    '没法按它折起来。\n\n'
-                    '在左边「3D 用的盒型」里选一个盒子，图案照客户稿贴。')
+                return ('这一页没有刀线，自动识别也没找到可用的线。\n\n'
+                        '在左边「3D 用的盒型」里选一个盒子（尺寸可改），'
+                        '就能看这个盒型的结构。')
+            return ('这份刀版折不起来：%s。\n\n'
+                    '在左边「3D 用的盒型」里选一个盒子可以看结构；'
+                    '要按客户刀版折，得让客户提供带完整压痕线的刀版。'
+                    % (d.fold_probe().get('why') or '压痕不全'))
         return ('这个盒型在当前尺寸下建不出模型，\n'
                 '改一下长宽高，或换一个盒型。')
 
@@ -650,12 +690,22 @@ class ClientPage(QWidget):
         why = hints[0] if hints else ''
         m = getattr(self, '_model', None) or {}
         approx = (m.get('why') or '') if m else ''
-        if getattr(self, '_no_art', False):
-            why = ('这个盒型只是结构示意，贴不了图案%s；换一个能真折的盒型可看贴图。'
-                   % (('（%s）' % approx) if approx else ''))
-        elif approx:
+        if getattr(self, '_flat', False):
+            why = ('这份刀版缺压痕线，折不成立体，现在是平摊图（图案与刀版 1:1）；'
+                   '在左边选个盒型可看结构。')
+        elif getattr(self, '_art_skip', ''):
+            why = self._art_skip
+        elif approx and not m.get('exact'):
             why = '3D 为结构近似：%s。' % approx
         tip = ['· ' + h for h in hints]
+        if d.die_source:
+            tip.insert(0, '· 刀线来源：%s' % {
+                'dao': '稿件里的 dao / Die cut 专色层（原文件刀线）',
+                'vector': '稿件里画在图案上的描边（原文件几何，误差 0）',
+                'raster': '按图案外轮廓反推（约 1mm 精度，需核对）',
+            }.get(d.die_source, d.die_source))
+        if getattr(self, '_art_skip', ''):
+            tip.append('· 为什么没贴图案：' + self._art_skip)
         if approx:
             tip.append('· 为什么不是真折叠：' + approx)
         if m.get('parts', 1) > 1:
@@ -675,7 +725,11 @@ class ClientPage(QWidget):
         else:
             self.stat_page_note.setText('页')
         self.stat_lines_val.setText(str(len(d.die.segments)) if d.die else '—')
-        self.stat_lines_note.setText('段（dao 层）' if d.die else '没有刀线层')
+        self.stat_lines_note.setText({
+            'dao': '段 · 稿件刀线层',
+            'vector': '段 · 自动识别（描边）',
+            'raster': '段 · 自动识别（轮廓）',
+        }.get(d.die_source, '段') if d.die else '没有刀线')
         self.lbl_region.setText(d.region_label() if d.kind else '整页')
         if d.kind:
             self.stat_box_val.setText('%g×%g×%g' % (d.L, d.W, d.H))

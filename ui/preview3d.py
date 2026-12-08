@@ -346,7 +346,8 @@ def build_model(kind, L, W, H):
             elif bad:
                 model['why'] = '有配件折出界（%g×%g×%g）' % bad[0]
             elif faces:
-                model.update(faces=picked, panels=panels, exact=True,
+                shown, rev = orient_out(picked)
+                model.update(faces=shown, rev=rev, panels=panels, exact=True,
                              parts=max(1, len(comps)),
                              dropped=len(panels) - sum(len(g) for g in comps))
             else:
@@ -396,9 +397,77 @@ def build_model_from_dieline(g):
     except Exception:
         return {'faces': [], 'panels': None, 'exact': False, 'H': float(g.height or 1),
                 'parts': 1}
-    return {'faces': [(list(f), 'body') for f in faces],
+    shown, rev = orient_out([(list(f), 'body') for f in faces])
+    return {'faces': shown, 'rev': rev,
             'panels': panels, 'exact': True, 'H': float(g.height or 1),
             'parts': max(1, len(comps))}
+
+
+def _rect_like(tex, tol=1.5):
+    """四个纹理坐标是否构成「从原点开始的轴对齐矩形」（平摊图的走法）。"""
+    (x0, y0), (x1, y1), (x2, y2), (x3, y3) = tex
+    return (abs(x0) < tol and abs(y0) < tol and
+            abs(y1 - y0) < tol and abs(x1 - x2) < tol and
+            abs(x3 - x0) < tol and abs(y3 - y2) < tol and
+            abs(x2) > tol and abs(y2) > tol)
+
+
+def _signed_volume(faces):
+    """闭合壳的有向体积（散度定理）。正 = 法向朝外，负 = 整只盒子被折反了。"""
+    v = 0.0
+    for pts, _tag in faces:
+        p = list(pts)
+        for i in range(1, len(p) - 1):
+            a, b, c = p[0], p[i], p[i + 1]
+            cx = b[1] * c[2] - b[2] * c[1]
+            cy = b[2] * c[0] - b[0] * c[2]
+            cz = b[0] * c[1] - b[1] * c[0]
+            v += (a[0] * cx + a[1] * cy + a[2] * cz) / 6.0
+    return v
+
+
+def orient_out(faces):
+    """把整壳的多边形绕向统一成「法向朝外」。返回 (faces, 是否翻过)。
+
+    刀版的面在 2D 里是按坐标绕的，映射成 3D 之后整只盒子的法向全指向里面（有向
+    体积为负）。渲染要按法向挑「朝镜头的外表面」，法向朝里就等于把外表面全判成
+    内壁——盒子看着像个敞口托盘、图案也只在看进去的地方露出来（用户 12-08 报的
+    「折叠逻辑不对」就是这个）。这里按体积一次性翻正，绕向之间的相对关系不变。
+
+    折叠动画每换一个角度都会重算面片，所以「要不要翻」只算一次，由调用方记住。
+    """
+    if not faces:
+        return faces, False
+    if _signed_volume(faces) < 0:
+        return [(list(reversed(p)), t) for p, t in faces], True
+    return faces, False
+
+
+def build_flat_model(g, art=None):
+    """把刀版平铺（不折）做成模型：一张纸 + 刀线。
+
+    只识别出外轮廓、没有压痕的稿子折不成盒子；这时硬折出来的东西肯定是错的。
+    平摊图则一定对——图案和刀版本来就是同一套坐标。所以这里不做三角化、不切面板：
+    直接铺一张「图案大小的纸」，刀线画在纸上面。少一层几何，就少一层出错的地方。
+
+    返回的 faces/polys 是同一块矩形（图案范围），lines 是刀线（三维段）。
+    """
+    segs = [(s.x1, s.y1, 0.0, s.x2, s.y2, 0.0)
+            for s in (getattr(g, 'segments', None) or [])]
+    if art is not None:
+        x0, y0 = float(art.x), float(art.y)
+        x1, y1 = x0 + float(art.w), y0 + float(art.h)
+    elif getattr(g, 'segments', None):
+        bx, by, bw, bh = g.bounds
+        x0, y0, x1, y1 = bx, by, bx + bw, by + bh
+    else:
+        x0, y0, x1, y1 = 0.0, 0.0, 1.0, 1.0
+    quad = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    return {'faces': [(list((x, y, 0.0) for x, y in quad), 'body')],
+            'panels': None, 'polys': [quad], 'lines': segs,
+            'exact': False, 'flat': True, 'fixed_fold': 0.0,
+            'H': float(y1 - y0), 'parts': 1,
+            'why': '刀版缺压痕线，只能平摊看'}
 
 
 class BoxPreview(QWidget):
@@ -414,6 +483,11 @@ class BoxPreview(QWidget):
         self._art_ppm = 1.0
         self._order = []          # faces[k] ↔ panels.polys[order[k]]
         self._tris = {}           # 面板索引 → 三角化结果（耳切只需算一次）
+        self._fixed = None        # 固定折叠比例（平摊模型锁死 0，滑杆不起作用）
+        self._flat = False        # 平摊模型：直接铺面板，不折叠
+        self._polys = []          # 平摊模型的面板多边形（mm）
+        self._lines = []          # 平摊模型上要画的刀线（三维段）
+        self._rev = False         # 模型是否整体翻过面（法向朝外）
         self.yaw = math.radians(28)
         self.pitch = math.radians(18)
         self.zoom = 1.0
@@ -429,24 +503,49 @@ class BoxPreview(QWidget):
         """直接给面片（近似体 / 老接口）：[(顶点列表, 标签)]。"""
         self._faces = list(faces)
         self._panels = None
+        self._flat = False
+        self._polys = []
+        self._lines = []
         self.update()
 
     def set_model(self, model):
+        was_flat = getattr(self, '_flat', False)
         self._panels = model.get('panels')
+        self._fixed = model.get('fixed_fold')
+        self._rev = bool(model.get('rev'))
+        self._flat = bool(model.get('flat'))
         self._tris = {}
-        if self._panels is not None:
+        if self._flat and model.get('polys'):
+            # 平摊图：一张纸 + 刀线，1:1 贴图案
+            self._polys = [list(lp) for lp in model['polys']]
+            self._lines = list(model.get('lines') or [])
+            self._order = []
+            self._panels = None
+            self._faces = [(list((x, y, 0.0) for x, y in lp), 'body')
+                           for lp in self._polys]
+            if not was_flat:
+                # 平的纸片只有在俯视角度才看得出形状；沿用盒子的斜视角会压成一条缝
+                self.yaw, self.pitch = 0.0, 1.42
+        elif self._panels is not None:
+            self._polys = []
+            self._lines = []
             self._set_ratio(self._ratio)
         else:
+            self._polys = []
+            self._lines = []
             self.set_shape(model['faces'])
         self.update()
 
     def _set_ratio(self, r):
         self._ratio = max(0.0, min(1.0, r))
-        if self._panels is None:
+        if self._panels is None or getattr(self, '_flat', False):
             return
+        r = self._ratio if self._fixed is None else float(self._fixed)
         # 逐层错开折：一起折的话链路末端的侧翼会同时甩出去，看着像炸开
-        faces, _h, order = fold3d.fold(self._panels, 90.0 * self._ratio,
+        faces, _h, order = fold3d.fold(self._panels, 90.0 * r,
                                        stagger=0.35, with_index=True)
+        if getattr(self, '_rev', False):
+            faces = [list(reversed(f)) for f in faces]
         self._order = order
         self._faces = [(list(f), 'body') for f in faces]
         self.update()
@@ -509,15 +608,25 @@ class BoxPreview(QWidget):
         那块就露出底色，看着像缺了个角（用户截图里顶面左半那块白）。耳切法对凹
         多边形也能铺满。
         """
-        if self._art_img is None or self._art is None or self._panels is None:
+        if self._art_img is None or self._art is None:
             return
-        if i >= len(self._order):
-            return
-        try:
-            pid = self._order[i]
-            poly_mm = self._panels.polys[pid]
-        except Exception:
-            return
+        rev = getattr(self, '_rev', False)
+        if self._polys:
+            if i >= len(self._polys):
+                return
+            poly_mm, pid = self._polys[i], -1 - i
+        else:
+            if self._panels is None or i >= len(self._order):
+                return
+            try:
+                pid = self._order[i]
+                poly_mm = self._panels.polys[pid]
+            except Exception:
+                return
+        # 模型整体翻过面（法向朝外）时，面片顶点是倒着排的；贴图的多边形要跟着
+        # 倒，否则「第 j 个顶点」两边指的不是同一个点，图案会左右反。
+        if rev and not self._polys:
+            poly_mm = list(reversed(poly_mm))
         n = qpoly.count()
         if n < 3 or len(poly_mm) != n:
             return
@@ -539,6 +648,18 @@ class BoxPreview(QWidget):
             tris = triangulate(poly_mm)
             self._tris[pid] = tris
         iw, ih = self._art_img.width(), self._art_img.height()
+
+        # 平摊图是「一张矩形纸贴整张图」：一次仿射画完，比切成两个三角形更准，
+        # 也不会在中间那条对角线上留一道缝。
+        if len(tex) == 4 and _rect_like(tex):
+            tr = self._affine([tex[0], tex[1], tex[3]], [scr[0], scr[1], scr[3]])
+            if tr is not None:
+                p.save()
+                p.setTransform(tr)
+                p.drawImage(QRectF(0, 0, iw, ih), self._art_img,
+                            QRectF(0, 0, iw, ih))
+                p.restore()
+                return
         for a, b, c in tris:
             tr = self._affine([tex[a], tex[b], tex[c]], [scr[a], scr[b], scr[c]])
             if tr is None:
@@ -657,6 +778,7 @@ class BoxPreview(QWidget):
             'normal': normal,
             'glued': glued,
             'proj': proj,
+            'rot': rot,
             'ground': min(allz),
         }
 
@@ -749,6 +871,16 @@ class BoxPreview(QWidget):
                 p.setPen(pen)
                 p.setBrush(Qt.NoBrush)
                 p.drawPolygon(polys[i])      # 贴图后补描边，否则整盒糊成一片
+
+        # ── 平摊图上的刀线 ────────────────────────────────
+        # 平摊模型只铺一张纸，刀线单独画：刀线是矢量，画在贴图上比切面板再贴准得多
+        if self._lines:
+            rot, proj = lay['rot'], lay['proj']
+            for x1, y1, z1, x2, y2, z2 in self._lines:
+                a = proj(rot((x1, y1, z1)))
+                b = proj(rot((x2, y2, z2)))
+                p.setPen(QPen(QColor(29, 33, 41, 210), 1.0))
+                p.drawLine(a, b)
         p.end()
 
 
