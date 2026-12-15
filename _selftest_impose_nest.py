@@ -90,7 +90,20 @@ for kind in ('snaplock', 'tube', 'gable', 'pillow'):
                         if dd < mind:
                             mind = dd
     assert mind >= 3.0 - 0.01, '%s 相邻行刀线间距 %.2f < 刀缝 3mm（会撞刀！）' % (kind, mind)
+    errs, _notes = imp.preflight(b2, d2.segments, origin=(ox, oy))
+    assert not any('压住' in e for e in errs), '%s 自动插拼不应误报压位：%r' % (kind, errs)
     print('[PASS] 碰撞安全：%s 相邻行刀线最小间距 %.2fmm ≥ 3mm' % (kind, mind))
+
+# ── 3.1 插拼压位：自动咬合不误报，手工拖到同坐标必须报警 ──
+r_check = max(imp.nested_layout(d.segments, 889, 1194, bleed=3, gutter=3), key=lambda x: x.count)
+origin = (d.bounds[0], d.bounds[1])
+errs, _notes = imp.preflight(r_check, d.segments, origin=origin)
+assert not any('压住' in e for e in errs), '自动插拼咬合不应误报压位：%r' % errs
+p0, p1 = r_check.placements[0], r_check.placements[1]
+p1.dx, p1.dy = p0.rx - p1.x, p0.ry - p1.y
+errs, _notes = imp.preflight(r_check, d.segments, origin=origin)
+assert any('压住' in e for e in errs), '插拼盒位手工拖到同坐标必须报压位：%r' % errs
+print('[PASS] 插拼压位：自动咬合放行，手工重叠报警')
 
 # ── 4. 无收益不更差：矩形刀版插拼候选不得多于网格 ──
 rect = [Seg(0, 0, 100, 0, LINE_CUT), Seg(100, 0, 100, 60, LINE_CUT),
@@ -131,6 +144,56 @@ app.processEvents()
 assert not p_page.result.params.get('nest'), '普通排法不应带 nest 参数'
 print('[PASS] 界面：排法切换生效，插拼结果带 nest 参数，摘要显示行距与多放数量')
 
+# ── 5.1 画板一键按钮：归位清除偏移/删除/锁定；插拼按钮清掉手动行列限制 ──
+assert not p_page.btn_reset.isHidden() and not p_page.btn_nest.isHidden(), '画板上应显示一键归位和一键插拼混拼按钮'
+p_page.arrange.setCurrentText('普通排法')
+p_page.calc()
+app.processEvents()
+_placements = p_page.result.placements
+_placements[0].dx, _placements[0].dy = 5.0, 7.0
+_placements[0].locked = True
+_placements[1].removed = True
+p_page.canvas.selected = 0
+p_page.btn_reset.click()
+app.processEvents()
+assert all(q.dx == 0 and q.dy == 0 and not q.removed and not q.locked for q in p_page.result.placements), \
+    '一键归位应清除偏移、删除和锁定'
+assert p_page.canvas.selected is None, '一键归位后应取消盒位选择'
+assert int(p_page.stat_active_val.text()) == p_page.result.count, '一键归位后有效盒位数应恢复'
+assert '已一键归位' in p_page.sel_label.text(), '一键归位后应给出明确反馈'
+print('[PASS] 一键归位：偏移、删除、锁定全部清除，有效盒位数恢复')
+
+p_page.ed_cols.setText('2')
+p_page.ed_rows.setText('2')
+p_page.chk_rot.setChecked(True)
+p_page.calc()
+app.processEvents()
+assert p_page.result.manual, '插拼按钮测试起点应为手动行列排布'
+p_page.btn_nest.click()
+app.processEvents()
+assert p_page.arrange.currentText().startswith('插拼'), '一键插拼混拼应切换到插拼排法'
+assert p_page.ed_cols.text() == '' and p_page.ed_rows.text() == '', '一键插拼混拼应清除手动行列数'
+assert not p_page.chk_rot.isChecked(), '一键插拼混拼应恢复自动旋转比选'
+assert p_page.result.params.get('nest') == 'rows', '一键插拼混拼应采用有收益的嵌套排法'
+assert '插拼' in p_page.summary.text(), '一键插拼混拼后摘要应显示插拼信息'
+_nest_expected = [(q.x, q.y, q.w, q.h, q.rotated, q.flip)
+                  for q in p_page.result.placements]
+for _i, _q in enumerate(p_page.result.placements):
+    _q.dx, _q.dy = 20.0 + _i, -15.0 - _i
+_nest_first = p_page.result.placements[0]
+_nest_first.rotated = not _nest_first.rotated
+_nest_first.w, _nest_first.h = _nest_first.h, _nest_first.w
+p_page.btn_nest.click()
+app.processEvents()
+_nest_actual = [(q.x, q.y, q.w, q.h, q.rotated, q.flip)
+                for q in p_page.result.placements]
+assert all(q.dx == 0 and q.dy == 0 for q in p_page.result.placements), \
+    '一键插拼混拼应清除手工偏移，实际 %r' % [(q.dx, q.dy) for q in p_page.result.placements]
+assert _nest_actual == _nest_expected, \
+    '一键插拼混拼应恢复自动嵌套位置与调头状态，不能保留手工旋转/偏移'
+assert '已一键插拼混拼' in p_page.sel_label.text(), '成功后应明确反馈已恢复自动嵌套排布'
+print('[PASS] 一键插拼混拼：自动清手动限制并采用嵌套排法')
+
 # ── 6. 插拼结果导出 PDF（flip 线段随版输出，文件可读）──
 from core.pdfout import export_impose  # noqa: E402
 p_page.arrange.setCurrentText('插拼（自动调头）')
@@ -163,5 +226,18 @@ assert ic.result.placements[0].flip == (not f0), 'F 键应调头选中盒位'
 ic.undo()
 assert ic.result.placements[0].flip == f0, '调头应可撤销'
 print('[PASS] 画板：F 键调头单盒，可撤销')
+
+ic.setLayout(p_page.result, p_page._dieline.segments, origin=p_page._origin)
+assert ic._blocked_by_neighbours([0]) == [], '插拼自动咬合不应触发画板压位提示'
+p0, p1 = ic.result.placements[0], ic.result.placements[1]
+p1.dx, p1.dy = p0.rx - p1.x, p0.ry - p1.y
+blocked = ic._blocked_by_neighbours([1])
+assert blocked == [0], '插拼盒位手工拖到同坐标必须提示被压盒位：%r' % blocked
+p_page._show_summary()
+assert '压住' in p_page.summary.text(), '手工插拼压位必须同步到页面摘要：%s' % p_page.summary.text()
+p1.dx, p1.dy = 0.0, 0.0
+p_page._show_summary()
+assert '压住' not in p_page.summary.text(), '恢复自动位置后页面摘要应清除压位警告'
+print('[PASS] 画板：插拼自动咬合不提示，手工压位提示')
 
 print('\n[PASS] 插拼（自动调头嵌套）自检全部通过')

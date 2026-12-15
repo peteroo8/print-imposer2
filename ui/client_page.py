@@ -1,41 +1,66 @@
 # -*- coding: utf-8 -*-
 """客户稿 3D 页：打开客户的 PDF / 图片 → 看整页彩稿 → 套盒型看立体效果。
 
-这一页是「客户稿」的唯一入口，别的页面不再挂客户稿的按钮：
-制版页只管制版（盒型 / 刀线 / 导出），拼版页只管排大版。客户稿在这里
-自成一套，互不干扰——之前把它塞进制版页，入口一多，加载一张没有刀线的
-稿子要先回答「垫在刀版下还是换底图」，答完还要裁、还要铺满，每一步都可能
-只显示其中一块，最后谁也说不清「稿子到底导没导全」。
+客户稿识别既可作为独立页面，也可嵌入制版页；两处复用同一套稿件状态、
+刀线识别和 3D 贴图逻辑。制版页中的客户稿工作区还可把识别结果应用回画板，
+继续编辑、自检和导出；拼版页仍只负责排大版。
 
 页面上三块：
 - 左：稿件（打开 / 选页）、盒型（3D 用哪套结构）、显示选项
 - 中：3D 成型预览（折叠滑杆、自转、复位）
 - 右：整页彩稿 + 刀线叠图（可滚轮缩放、拖动、双击复位）——「导没导全」看这里
 """
+import functools
 import os
+
+from PIL import Image
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
     QComboBox, QCheckBox, QGroupBox, QFileDialog, QMessageBox, QScrollArea,
     QSplitter, QSizePolicy, QStackedWidget, QSlider, QInputDialog,
 )
-from PySide6.QtCore import Qt, QPointF, QRectF, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import (Qt, QPointF, QRectF, QObject, QRunnable,
+                             QThreadPool, QTimer, Signal)
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 
-from core.clientdoc import ClientDoc, IMAGE_EXT
-from core.dieline import KIND_LIST, KIND_NAMES, LINE_CUT, LINE_CREASE, LINE_GLUE
+from core.clientdoc import ClientDoc, IMAGE_EXT, FIT_STRETCH, FIT_COVER
+from core.dieline import (box, KIND_LIST, KIND_NAMES, Dieline,
+                          LINE_CUT, LINE_CREASE, LINE_GLUE)
+from core import kindfit
 from ui import theme
 from ui.canvas import qpixmap_from_pil
 from ui.preview3d import (BoxPreview, build_model, build_model_from_dieline,
                           build_flat_model)
 
 COLORS = {LINE_CUT: '#1d2129', LINE_CREASE: '#2f7fd1', LINE_GLUE: '#d0392b'}
+# 「补出来的刀版」用橙色，和客户自己的刀线（黑/蓝/红）区分开：线型照样是
+# 实线=裁切、虚线=压痕、点线=糊口。
+EXTRA_COLORS = {LINE_CUT: '#c2410c', LINE_CREASE: '#c2410c', LINE_GLUE: '#c2410c'}
 FLAT_MAX_PX = 2400          # 展开图显示用的位图上限：再大只是吃内存
+ART_MAX_PX = 2400           # 贴到 3D 上的彩稿上限：预览窗口才几百像素，再大只是吃内存
 NO_KIND = '（不套盒型）'
 
 
+def _qimage(pil):
+    """PIL 图 → QImage（自带一份拷贝，不依赖 PIL 缓冲区的生命周期）。"""
+    try:
+        im = pil.convert('RGBA')
+        buf = im.tobytes('raw', 'RGBA')
+        return QImage(buf, im.width, im.height, im.width * 4,
+                      QImage.Format_RGBA8888).copy()
+    except Exception:
+        return None
+
+
+@functools.cache
 def _foldable(kind):
-    """这个盒型能不能按刀版折（折得起才能贴图案；否则只是结构示意）。"""
+    """这个盒型能不能按刀版折（折得起才画得出刀线；否则只是结构示意）。
+
+    一次 3D 建模约 4ms，而盒型下拉框每次建界面都要问 30 个盒型（两个客户稿页面
+    各一遍），原来还有「sorted 的 key 问一次、addItem 再问一次」的重复——启动时
+    纯为这一行提示文字跑 120 次建模。结果只取决于盒型，缓存即可。
+    """
     try:
         from ui.preview3d import build_model
         return build_model(kind, 120, 80, 60).get('panels') is not None
@@ -43,10 +68,30 @@ def _foldable(kind):
         return False
 
 
+class _GuessSignals(QObject):
+    done = Signal(object)
+
+
+class _GuessTask(QRunnable):
+    """后台认盒型：只做纯计算（kindfit 比对），不碰界面；结果用信号送回主线程。"""
+
+    def __init__(self, crop):
+        super().__init__()
+        self.crop = crop
+        self.signals = _GuessSignals()
+
+    def run(self):
+        try:
+            cands = kindfit.guess(self.crop)
+        except Exception:
+            cands = []
+        self.signals.done.emit(cands)
+
+
 class FlatView(QWidget):
     """整页彩稿 + 刀线叠图。滚轮缩放、拖动平移、双击回到全页。
 
-    「框选」模式下左键拖一个框，框里就是贴到盒子上的那一块（regionPicked）。
+    「框选」模式下左键拖一个框，识别盒型时只看框里那一块（regionPicked）。
     """
 
     regionPicked = Signal(float, float, float, float)
@@ -55,8 +100,9 @@ class FlatView(QWidget):
         super().__init__(parent)
         self.art = None
         self.die = None
+        self.extra = None           # 补出来的刀版（彩稿缺压痕线时按盒型补的）
         self.show_die = True
-        self.region = None          # 贴图范围（页面 mm）
+        self.region = None          # 识别范围（页面 mm）
         self.pick_mode = False
         self._pix = None
         self._zoom = 1.0
@@ -81,9 +127,14 @@ class FlatView(QWidget):
             self._zoom, self._pan = 1.0, QPointF(0, 0)
         self.update()
 
+    def set_extra(self, die):
+        """补出来的刀版（可为空）。和彩稿同一套坐标，叠在上面看软件补了哪些线。"""
+        self.extra = die
+        self.update()
+
     def set_empty(self, text):
         self._empty = text
-        self.art = self.die = self._pix = None
+        self.art = self.die = self._pix = self.extra = None
         self.update()
 
     # ── 几何 ──
@@ -135,6 +186,20 @@ class FlatView(QWidget):
                     a = self._to_screen(r, s.x1, s.y1)
                     b = self._to_screen(r, s.x2, s.y2)
                     p.drawLine(QPointF(*a), QPointF(*b))
+        if self.show_die and self.extra is not None and self.extra.segments:
+            for kind, color in EXTRA_COLORS.items():
+                pen = QPen(QColor(color), 1.1 if kind != LINE_CUT else 1.4)
+                if kind == LINE_CREASE:
+                    pen.setStyle(Qt.DashLine)
+                elif kind == LINE_GLUE:
+                    pen.setStyle(Qt.DotLine)
+                p.setPen(pen)
+                for s in self.extra.segments:
+                    if s.kind != kind:
+                        continue
+                    a = self._to_screen(r, s.x1, s.y1)
+                    b = self._to_screen(r, s.x2, s.y2)
+                    p.drawLine(QPointF(*a), QPointF(*b))
         if self.region is not None:
             a = self._to_screen(r, self.region[0], self.region[1])
             b = self._to_screen(r, self.region[0] + self.region[2],
@@ -152,7 +217,8 @@ class FlatView(QWidget):
         p.setFont(QFont('Microsoft YaHei', 8))
         p.drawText(QRectF(8, self.height() - 18, self.width() - 16, 14),
                    Qt.AlignLeft | Qt.AlignVCenter,
-                   '整页 %g×%g mm · 缩放 %d%%' % (self.art.w, self.art.h, round(self._zoom * 100)))
+                   '整页 %g×%g mm · 缩放 %d%%' % (self.art.w, self.art.h, round(self._zoom * 100))
+                   + ('　·　橙色＝软件补的刀版' if self.extra is not None else ''))
         p.end()
 
     # ── 交互 ──
@@ -215,13 +281,24 @@ class FlatView(QWidget):
 class ClientPage(QWidget):
     """客户稿 3D 页。所有状态在 self.doc（core.clientdoc.ClientDoc）里。"""
 
-    def __init__(self, plate=None, parent=None):
+    applied_to_plate = Signal()
+
+    def __init__(self, plate=None, parent=None, compact=False):
         super().__init__(parent)
         self.plate = plate
+        self.compact = bool(compact)
         self.doc = ClientDoc()
         self._model = None
+        self._guess = []            # 识别出来的盒型候选
+        self._guess_note = ''       # 识别结果的一句话
+        self._guess_die = None      # 后台识别针对的那份刀版（回来时对不上就作废）
+        self._kind_manual = False   # 用户自己选过盒型：这一份稿不再自动套
+        self._region_manual = False
+        self._art_cache = None      # 上一次贴到 3D 上的彩稿（按签名复用，别每次重缩）
+        self._guess_timer = QTimer(self)
+        self._guess_timer.setSingleShot(True)
+        self._guess_timer.timeout.connect(self._run_deferred_guess)
         self._build()
-        self._sync_from_plate()
         self._refresh_all()
 
     # ── 界面 ────────────────────────────────────────
@@ -229,20 +306,21 @@ class ClientPage(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 12, 16, 12)
         outer.setSpacing(10)
-        outer.addWidget(theme.page_header(
-            '客户稿 3D', '打开客户的 PDF / 图片 → 看整页彩稿 → 套盒型看立体效果'))
+        if not self.compact:
+            outer.addWidget(theme.page_header(
+                '客户稿 3D', '打开客户的 PDF / 图片 → 看整页彩稿 → 套盒型看立体效果'))
 
-        stats = QHBoxLayout()
-        stats.setSpacing(12)
-        self.stat_page, self.stat_page_val, self.stat_page_note = theme.stat_card(
-            '稿件页数', '—', '页', 'blue', 'layers')
-        self.stat_lines, self.stat_lines_val, self.stat_lines_note = theme.stat_card(
-            '客户刀线', '—', '段（dao 层）', 'accent', 'lines')
-        self.stat_box, self.stat_box_val, self.stat_box_note = theme.stat_card(
-            '3D 盒子', '—', '长×宽×高 mm', 'green', 'cube')
-        for c in (self.stat_page, self.stat_lines, self.stat_box):
-            stats.addWidget(c, 1)
-        outer.addLayout(stats)
+            stats = QHBoxLayout()
+            stats.setSpacing(12)
+            self.stat_page, self.stat_page_val, self.stat_page_note = theme.stat_card(
+                '稿件页数', '—', '页', 'blue', 'layers')
+            self.stat_lines, self.stat_lines_val, self.stat_lines_note = theme.stat_card(
+                '客户刀线', '—', '段（dao 层）', 'accent', 'lines')
+            self.stat_box, self.stat_box_val, self.stat_box_note = theme.stat_card(
+                '3D 盒子', '—', '长×宽×高 mm', 'green', 'cube')
+            for c in (self.stat_page, self.stat_lines, self.stat_box):
+                stats.addWidget(c, 1)
+            outer.addLayout(stats)
 
         split = QSplitter(Qt.Horizontal)
         split.setChildrenCollapsible(False)
@@ -286,10 +364,12 @@ class ClientPage(QWidget):
         gb.setSpacing(4)
         self.cb_kind = QComboBox()
         self.cb_kind.addItem(NO_KIND, None)
-        # 能折的排前面（能贴图案），不能折的标「只示意」，别让人选了半天看不到图案
-        for k in sorted(KIND_LIST, key=lambda x: (not _foldable(x), KIND_LIST.index(x))):
+        # 能折的排前面（折起来才看得到刀线），不能折的标「只示意」
+        _can = {k: _foldable(k) for k in KIND_LIST}       # 每个盒型只问一次
+        _idx = {k: i for i, k in enumerate(KIND_LIST)}
+        for k in sorted(KIND_LIST, key=lambda x: (not _can[x], _idx[x])):
             name = KIND_NAMES[k]
-            self.cb_kind.addItem(name if _foldable(k) else name + ' · 只示意', k)
+            self.cb_kind.addItem(name if _can[k] else name + ' · 只示意', k)
         self.cb_kind.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.cb_kind.currentIndexChanged.connect(self._on_kind)
         gb.addWidget(self.cb_kind)
@@ -312,31 +392,42 @@ class ClientPage(QWidget):
         b_plate.setToolTip('取制版页当前的盒型和长宽高（推荐：那边尺寸是准的）')
         b_plate.clicked.connect(self._sync_from_plate)
         rowb.addWidget(b_plate)
+        self.btn_guess = QPushButton('识别盒型')
+        self.btn_guess.setToolTip('从客户刀版反推这是哪个盒型、多大尺寸。\n'
+                                  '彩稿自己的刀版折得起来时只作参考，不替换结构。')
+        self.btn_guess.clicked.connect(lambda: self._auto_kind(force=True))
+        rowb.addWidget(self.btn_guess)
         gb.addLayout(rowb)
-        gb.addWidget(self._sub_label('盒子按这个盒型的结构算，图案仍是客户稿；'
-                                     '留空则不套盒型。'))
+        self.btn_apply_plate = QPushButton('应用到制版画板')
+        self.btn_apply_plate.setToolTip('把当前识别结果放到制版画板，继续编辑、自检和导出')
+        self.btn_apply_plate.setVisible(bool(self.plate is not None and self.compact))
+        self.btn_apply_plate.clicked.connect(self.apply_to_plate)
+        gb.addWidget(self.btn_apply_plate)
+        self.chk_auto = QCheckBox('打开稿件后先自动识别盒型')
+        self.chk_auto.setChecked(True)
+        self.chk_auto.setToolTip('认得准（相似度 ≥ %.2f）才自动套用；\n'
+                                 '认不准只列候选，3D 先按客户刀版显示。' % kindfit.CONFIDENT)
+        gb.addWidget(self.chk_auto)
+        gb.addWidget(self._sub_label('彩稿自己的刀版折得起来时，3D 默认按它折；'
+                                     '在这里选一个盒型就改按盒型折。'))
         lv.addWidget(g_box)
 
         g_view = QGroupBox('显示')
         vl = QVBoxLayout(g_view)
         vl.setSpacing(4)
-        self.chk_art = QCheckBox('贴客户图案')
-        self.chk_art.setChecked(True)
-        self.chk_art.toggled.connect(lambda _on: self._rebuild())
         self.chk_die = QCheckBox('展开图上叠刀线')
         self.chk_die.setChecked(True)
         self.chk_die.toggled.connect(self._refresh_flat)
-        self.cb_fit = QComboBox()
-        self.cb_fit.addItem('图案铺满刀版（拉伸）', 'stretch')
-        self.cb_fit.addItem('等比铺满、多出的裁掉', 'cover')
-        self.cb_fit.setToolTip('客户稿的展开尺寸和自己的盒型对不上时：\n'
-                               '拉伸 = 整张稿压进刀版，图案一个不丢；\n'
-                               '等比 = 不变形，但四边会裁掉一点。')
-        self.cb_fit.currentIndexChanged.connect(self._on_fit)
-        vl.addWidget(self.chk_art)
         vl.addWidget(self.chk_die)
-        vl.addWidget(self.cb_fit)
-
+        self.chk_art = QCheckBox('3D 上贴彩稿')
+        self.chk_art.setChecked(True)
+        self.chk_art.setToolTip('关掉就是白盒 + 刀线，方便对照图案和结构')
+        self.chk_art.toggled.connect(self._apply_art)
+        vl.addWidget(self.chk_art)
+        vl.addWidget(self._sub_label('彩稿缺面板折线时，软件先按它自己已有的压痕位置补'
+                                     '（展开图里橙色那几段），3D 按彩稿自己的刀版折、'
+                                     '图案 1:1 贴上去；一条压痕都没有、补不出来时，'
+                                     '才按选中的盒型补一套刀版。'))
         lv.addWidget(g_view)
         lv.addStretch(1)
         left_scroll.setWidget(lh)
@@ -346,6 +437,13 @@ class ClientPage(QWidget):
         ml = QVBoxLayout(mid)
         ml.setContentsMargins(0, 0, 0, 0)
         ml.setSpacing(6)
+        self.lbl_warn = QLabel('')
+        self.lbl_warn.setWordWrap(True)
+        self.lbl_warn.setVisible(False)
+        self.lbl_warn.setStyleSheet(
+            'background:#FFF4CE; border:1px solid #F0C36D; border-radius:4px;'
+            'padding:6px 8px; color:#5C4400;')
+        ml.addWidget(self.lbl_warn)
         self.stack3d = QStackedWidget()
         self.preview = BoxPreview()
         self.stack3d.addWidget(self.preview)
@@ -389,13 +487,14 @@ class ClientPage(QWidget):
         cap.setProperty('Sub', True)
         self.lbl_region = QLabel('整页')
         self.lbl_region.setProperty('Sub', True)
-        self.lbl_region.setToolTip('贴到盒子上的图案取自哪一块（点「框选」在图上拖一个框）')
+        self.lbl_region.setToolTip('识别盒型时只看哪一块刀线（点「框选」在图上拖一个框）')
         self.btn_pick = QPushButton('框选')
         self.btn_pick.setCheckable(True)
-        self.btn_pick.setToolTip('在展开图上按住左键拖一个框：框里那块图案贴到盒子上')
+        self.btn_pick.setToolTip('在展开图上按住左键拖一个框：识别盒型时只看框里的刀线\n'
+                                 '（一页排了好几款时，不框就会把整页当成一只盒子）')
         self.btn_pick.toggled.connect(self._on_pick_mode)
         self.btn_whole = QPushButton('整页')
-        self.btn_whole.setToolTip('取消框选，整页图案贴到盒子上')
+        self.btn_whole.setToolTip('取消框选，按整页刀线识别')
         self.btn_whole.clicked.connect(self._use_whole_page)
         caprow.addWidget(cap)
         caprow.addStretch(1)
@@ -443,6 +542,9 @@ class ClientPage(QWidget):
                 '图片 (*.png *.jpg *.jpeg *.bmp *.tif *.tiff);;所有文件 (*.*)')
         if not path:
             return False
+        self._kind_manual = False
+        self._region_manual = False
+        self.doc.clear_kind()
         ext = os.path.splitext(path)[1].lower()
         if ext in IMAGE_EXT:
             # 像素没有物理尺寸：不猜，问一次
@@ -477,6 +579,7 @@ class ClientPage(QWidget):
         return True
 
     def _after_load(self):
+        self._auto_kind()
         self._fill_pages()
         self._refresh_all()
 
@@ -501,6 +604,9 @@ class ClientPage(QWidget):
         if i < 0 or not self.doc.page_count or i == self.doc.page:
             return
         self.doc.set_page(i)
+        self._kind_manual = False
+        self._region_manual = False
+        self._auto_kind()
         self._fill_pages()
         self._refresh_all()
 
@@ -511,11 +617,128 @@ class ClientPage(QWidget):
             self.status_hint('先打开一页 PDF / AI 稿，图片没有可识别的矢量')
             return False
         ok, msg = d.reedetect_die()
+        self._auto_kind()
         self._refresh_all()
         self.status_hint(msg if ok else ('没认出来：' + msg))
         return ok
 
     # ── 盒型 ────────────────────────────────────────
+    def _auto_kind(self, force=False):
+        """先认盒型，再做 3D。
+
+        客户稿的刀版十有八九折不起来（压痕没画全），以前只能让用户自己猜一个
+        盒型；猜错了图案和刀版对不上，3D 上就是一张灰模。这里拿客户刀线的
+        线结构去比盒型库，认得准就直接套上。
+
+        force=True 是用户点「识别盒型」：不管像不像都套最像的那个，并立刻重建 3D。
+        """
+        self._recognize(force)
+        if force:
+            self._rebuild()
+            if self._guess_note:
+                self.status_hint(self._guess_note)
+
+    def _recognize(self, force=False):
+        d = self.doc
+        self._guess = []
+        self._guess_note = ''
+        if d.die is None or not d.die.segments:
+            return
+        if force:
+            self._apply_cands(d.guess_kind(), force=True)
+            return
+        if d.can_fold_die:
+            # 彩稿自己的刀版折得起来：结构就按它折，图案 1:1——库里的盒型面板位置
+            # 和彩稿对不齐，套上去每个面都会取到别人的图案（12-09 用户报的
+            # 「3D 和彩稿不一致」）。盒型照样要认（用户要的是「先认出盒型再看 3D」），
+            # 认出来只当参考、不换结构。
+            self._guess_note = self._own_fold_note()
+        if self.chk_auto.isChecked():
+            # 识别要 1.9s：载入时推到首帧画完之后、丢进后台线程，不卡开档。
+            self._guess_timer.start(150)
+
+    def _apply_cands(self, cands, force=False):
+        """拿到候选之后：能按彩稿自己折的只补提示；折不起来的按置信度决定套不套。"""
+        d = self.doc
+        self._guess = cands
+        if d.can_fold_die:
+            self._guess_note = self._own_fold_note()
+            return
+        fold_why = d.fold_probe().get('why') or '压痕不全'
+        if not cands:
+            self._guess_note = ('这份刀版折不起来（%s），盒型也没认出来；'
+                                '3D 先按平摊图显示，请在左边手动选一个盒型。' % fold_why)
+            return
+        best = cands[0]
+        auto = force or (not self._kind_manual and best['score'] >= kindfit.CONFIDENT)
+        if not auto:
+            names = '、'.join('%s（%.2f）' % (c['name'], c['score']) for c in cands[:3])
+            self._guess_note = ('这份刀版折不起来（%s），3D 先按平摊图显示。'
+                                '盒型认不准，最像的是：%s。'
+                                '点「识别盒型」可以强行套用最像的那个，也可以自己选。'
+                                % (fold_why, names))
+            return
+        if not d.apply_guess(best):
+            return
+        if not build_model(d.kind, d.L, d.W, d.H).get('faces'):
+            # 认对了盒型但这个尺寸建不出模型：宁可不套，也别给一个空白 3D
+            d.clear_kind()
+            self._guess_note = ('认出的盒型「%s」在 %g×%g×%g mm 下建不出模型，'
+                                '请在左边手动调整尺寸或换一个盒型。'
+                                % (best['name'], best['L'], best['W'], best['H']))
+            return
+        self._guess_note = '已自动识别盒型：%s' % kindfit.label(best)
+        self._sync_kind_widgets()
+
+    def _own_fold_note(self):
+        """按彩稿自己的刀版折时的那句提示（认完盒型再补上「最像谁」）。"""
+        d = self.doc
+        added = d.added_die()
+        n = len(added.segments) if added is not None else 0
+        tail = ''
+        if self._guess:
+            best = self._guess[0]
+            if best['score'] >= kindfit.CONFIDENT:
+                tail = '；这份刀版最像「%s」（相似度 %.2f）' % (best['name'], best['score'])
+            else:
+                # 认不准就别点名：报一个 0.23 分的「最像」出去，用户会当成答案
+                tail = '；盒型认不准，结构按彩稿自己的刀版折'
+        return ('按彩稿自己的刀版折%s，图案 1:1 贴在各个面上%s。'
+                % ('（软件补了 %d 段压痕）' % n if n else '', tail))
+
+    def _run_deferred_guess(self):
+        """首帧画完之后认盒型：识别放后台线程，界面不等它。"""
+        d = self.doc
+        if d.die is None or not d.die.segments or not self.chk_auto.isChecked():
+            return
+        segs = d.scope_segments()
+        if not segs:
+            return
+        self._guess_die = d.die
+        task = _GuessTask(Dieline(name='识别范围', kind='crop', width=0, height=0,
+                                  segments=segs))
+        task.signals.done.connect(self._guess_done)
+        self._guess_task = task            # 留着引用，别让线程池里的对象被回收
+        QThreadPool.globalInstance().start(task)
+
+    def _guess_done(self, cands):
+        """后台识别回来了：期间换过稿子或用户自己选过盒型，这份结果就作废。"""
+        d = self.doc
+        if d.die is None or d.die is not self._guess_die or self._kind_manual:
+            return
+        before = d.kind
+        self._apply_cands(cands)
+        if d.kind != before:
+            self._rebuild()
+        else:
+            self._show_note()
+
+    def _show_note(self):
+        msg = self._guess_note
+        self.lbl_warn.setText(msg)
+        self.lbl_warn.setVisible(bool(msg))
+        self._refresh_info()
+
     def _sync_kind_widgets(self):
         """把 doc 的盒型/尺寸回填到控件（不触发重算）。"""
         d = self.doc
@@ -525,6 +748,30 @@ class ClientPage(QWidget):
         self.cb_kind.blockSignals(False)
         for k, e in self.ed_dim.items():
             e.setText('%.0f' % getattr(d, k) if getattr(d, k) else '')
+
+    def apply_to_plate(self):
+        """把当前 3D 使用的结构落到制版画板。"""
+        p = self.plate
+        if p is None:
+            return False
+        d = self.doc
+        kind = None
+        dims = None
+        if d.own_fold:
+            g = d.own_die()
+        elif d.kind:
+            kind = d.kind
+            dims = (d.L, d.W, d.H)
+            g = box(kind, *dims)
+        else:
+            g = d.die
+        if g is None or not g.segments:
+            self.status_hint('还没有可应用到制版画板的刀线；请先打开稿件并识别刀线或选择盒型')
+            return False
+        p.apply_recognized_die(g, kind=kind, dims=dims, source=d.name or '客户稿')
+        self.applied_to_plate.emit()
+        self.status_hint('已应用到制版画板：%s' % g.name)
+        return True
 
     def _sync_from_plate(self):
         """拿制版页当前的盒型和长宽高当起点。"""
@@ -539,13 +786,17 @@ class ClientPage(QWidget):
             H = float(p.param_edits['H'].text() or 60)
         except Exception:
             L, W, H = 120.0, 80.0, 60.0
-        self.doc.use_kind(kind, L, W, H)
+        self._kind_manual = True
+        self._guess_note = ''
+        self.doc.use_kind(kind, L, W, H, forced=True)
         self._sync_kind_widgets()
         self._rebuild()
 
     def _on_kind(self, *_):
         kind = self.cb_kind.currentData()
+        self._guess_note = ''
         if not kind:
+            self._kind_manual = True
             self.doc.clear_kind()
             self._rebuild()
             return
@@ -554,88 +805,116 @@ class ClientPage(QWidget):
                        for k, v in (('L', 120), ('W', 80), ('H', 60)))
         except ValueError:
             return
-        if not self.doc.use_kind(kind, L, W, H):
+        if not self.doc.use_kind(kind, L, W, H, forced=True):
             return
+        self._kind_manual = True
         self._rebuild()
 
-    def _on_fit(self, _i):
-        self.doc.fit = self.cb_fit.currentData() or 'stretch'
-        self._rebuild()
-
-    # ── 贴图范围 ────────────────────────────────────
+    # ── 识别范围 ────────────────────────────────────
     def _on_pick_mode(self, on):
         self.flat.pick_mode = bool(on)
         self.flat.setCursor(Qt.CrossCursor if on else Qt.OpenHandCursor)
         if on:
-            self.status_hint('在右下展开图上拖一个框，框里那块图案会贴到盒子上')
+            self.status_hint('在右下展开图上拖一个框：识别盒型时只看框里的刀线')
 
     def _on_region_picked(self, x, y, w, h):
         self.doc.set_region(x, y, w, h)
+        self._region_manual = True
         self.btn_pick.setChecked(False)
         self._rebuild()
-        self.status_hint('贴图范围已设为 %s；要重画就再点一次「框选」'
+        self.status_hint('识别范围已设为 %s；要重画就再点一次「框选」'
                          % self.doc.region_label())
 
     def _use_whole_page(self):
         self.doc.clear_region()
+        self._region_manual = True
         self.btn_pick.setChecked(False)
         self._rebuild()
-        self.status_hint('贴图范围恢复为整页')
+        self.status_hint('识别范围恢复为整页')
 
     # ── 3D ─────────────────────────────────────────
     def _rebuild(self):
         d = self.doc
         model = None
-        art = None
-        self._art_skip = ''
         self._flat = False
-        if d.kind:
+        die = d.die_for_view()
+        own = d.own_die()
+        if die is not None and die is own:
+            # 彩稿自己的刀版：面板就是彩稿上的面板，贴图 1:1，不会串面
+            model = build_model_from_dieline(die)
+            if not model.get('faces'):
+                model = None
+        elif d.kind:
             model = build_model(d.kind, d.L, d.W, d.H)
             if not model.get('faces'):
                 model = None
-            if model is not None and self.chk_art.isChecked():
-                # 「整页图案压进刀版」只有两边是同一套展开图时才成立。
-                # 不是的话每个面都会取到别人的图案——用户看到的就是「图错了」。
-                ok, pct, why = d.art_fit(d.die_for_view())
-                if ok:
-                    art = d.art_for(d.die_for_view())
-                elif d.die is not None:
-                    self._art_skip = why
-                else:
-                    # 稿子里没有刀线可参照，只能按整页贴，标明是示意图
-                    art = d.art_for(d.die_for_view())
-                    self._art_skip = ('这一页没有刀线，图案是按整页贴上去的示意效果，'
-                                      '各面对应关系不保证')
         elif d.die is not None:
-            probe = d.fold_probe()
-            if probe['ok']:
-                model = build_model_from_dieline(d.die)
-            else:
-                model = build_flat_model(d.die, d.art)
-                self._flat = True
-            if model and model.get('faces') and self.chk_art.isChecked():
-                art = d.art_for(d.die)
+            model = build_flat_model(d.die)
+            self._flat = True
         if model is not None and not model.get('faces'):
             model = None
         self._model = model
-        self._no_art = bool(self._art_skip) or art is None
+        # 顶部警告条讲的是「这份稿子怎么处理的」。套了盒型之后就不再按客户刀版折了，
+        # 保留打开时的提示会自相矛盾（选完盒型还写着「按彩稿自己的刀版折」）。
+        msg = self._guess_note if d.own_fold else ''
+        self.lbl_warn.setText(msg)
+        self.lbl_warn.setVisible(bool(msg))
         if model is None:
             self.stack3d.setCurrentIndex(1)
             self.placeholder.setText(self._why_no_3d())
             self.sld_fold.setEnabled(False)
-            self.preview.setArt(None)
         else:
             self.preview.set_model(model)
             self.stack3d.setCurrentIndex(0)
-            self.preview.setArt(art)
             can_fold = model.get('panels') is not None and model.get('fixed_fold') is None
             self.preview.set_fold(1.0 if can_fold else 0.0)
             self.sld_fold.setEnabled(can_fold)
             self.lbl_fold.setText('折叠 %d%%' % self.sld_fold.value()
                                   if can_fold else ('平摊' if self._flat else '不可折叠'))
+        self._apply_art()
         self._refresh_flat()
         self._refresh_info()
         self._refresh_stats()
+
+    def _apply_art(self, *_):
+        """把彩稿贴到 3D 的各个面上。
+
+        贴图坐标必须和模型的面板是同一套：按彩稿自己的刀版折时，图案直接用整页稿
+        1:1（每个面取到的都是它自己那一块）；套了盒型才需要把识别范围裁出来、
+        竖排的转 90°、再对齐到刀版外框。
+
+        贴图只跟「哪一页彩稿 + 哪个盒型 + 刀版外框」有关，折叠角度、面板怎么排都
+        影响不到它。_rebuild 每次都调这里，以前每次都把 5906×2953 的整页稿重缩
+        一遍（实测 160ms），拖滑块、换盒型就一卡一卡。算过一次就按签名留着。
+        """
+        d = self.doc
+        self.preview.set_art(None, None)
+        if self._model is None or not self.chk_art.isChecked() or d.art is None:
+            return
+        die = d.die_for_view()
+        if die is None:
+            die = d.die                      # 平摊图：客户自己的刀版坐标
+        if die is None:
+            return
+        sig = (id(d.art), d.kind, d.rot90, d.fit, d.region, tuple(die.bounds))
+        hit = self._art_cache
+        if hit is not None and hit[0] == sig:
+            self.preview.set_art(hit[1], hit[2])
+            return
+        art = d.art_for(die)
+        if art is None:
+            return
+        im = art.image
+        if max(im.width, im.height) > ART_MAX_PX:
+            k = ART_MAX_PX / float(max(im.width, im.height))
+            im = im.resize((max(1, int(im.width * k)), max(1, int(im.height * k))),
+                           Image.LANCZOS)
+        img = _qimage(im)
+        if img is None:
+            return
+        box = (art.x, art.y, art.w, art.h)
+        self._art_cache = (sig, img, box, d.art)   # 留住 d.art，id 才不会被复用
+        self.preview.set_art(img, box)
 
     def _why_no_3d(self):
         d = self.doc
@@ -650,8 +929,9 @@ class ClientPage(QWidget):
                         '在左边「3D 用的盒型」里选一个盒子（尺寸可改），'
                         '就能看这个盒型的结构。')
             return ('这份刀版折不起来：%s。\n\n'
-                    '在左边「3D 用的盒型」里选一个盒子可以看结构；'
-                    '要按客户刀版折，得让客户提供带完整压痕线的刀版。'
+                    '客户稿只画了外轮廓、一条压痕都没有时，软件补不出折线；'
+                    '点左边的「识别盒型」让软件反推这是哪个盒子，'
+                    '或者自己选一个盒型看结构。'
                     % (d.fold_probe().get('why') or '压痕不全'))
         return ('这个盒型在当前尺寸下建不出模型，\n'
                 '改一下长宽高，或换一个盒型。')
@@ -673,7 +953,10 @@ class ClientPage(QWidget):
                                 else '打开客户稿件后，这里显示整页彩稿')
             return
         self.flat.set_content(d.art, d.die, self.chk_die.isChecked())
-        self.flat.set_region(d.region if d.kind else None)
+        self.flat.set_extra(d.struct_die())
+        # 按彩稿自己的刀版折时，「识别范围」不参与任何计算，画出来只会和橙色的
+        # 补线混在一起
+        self.flat.set_region(None if d.own_fold else d.region)
 
     def _refresh_info(self):
         """信息区只留「这是什么稿 + 为什么 3D 长这样」两行，其余进悬停提示。
@@ -690,22 +973,39 @@ class ClientPage(QWidget):
         why = hints[0] if hints else ''
         m = getattr(self, '_model', None) or {}
         approx = (m.get('why') or '') if m else ''
-        if getattr(self, '_flat', False):
-            why = ('这份刀版缺压痕线，折不成立体，现在是平摊图（图案与刀版 1:1）；'
-                   '在左边选个盒型可看结构。')
-        elif getattr(self, '_art_skip', ''):
-            why = self._art_skip
-        elif approx and not m.get('exact'):
+        note = getattr(self, '_guess_note', '')
+        if approx and not m.get('exact'):
+            # 「画的是近似体」必须压过一切其他说明：以前 _guess_note 优先级最高，
+            # 打开客户稿时写下的「按彩稿自己的刀版折」会在换成盒型后继续显示，
+            # 于是 3D 画着近似体、文字却说按客户刀版折（12-14 实测）。
             why = '3D 为结构近似：%s。' % approx
+        elif note and d.own_fold:
+            why = note
+        elif self._flat:
+            why = ('这份刀版缺压痕线，折不成立体，现在是平摊的刀版图；'
+                   '在左边选个盒型可看结构。')
         tip = ['· ' + h for h in hints]
+        if note:
+            tip.insert(0, '· 盒型识别：' + note)
         if d.die_source:
             tip.insert(0, '· 刀线来源：%s' % {
                 'dao': '稿件里的 dao / Die cut 专色层（原文件刀线）',
                 'vector': '稿件里画在图案上的描边（原文件几何，误差 0）',
                 'raster': '按图案外轮廓反推（约 1mm 精度，需核对）',
             }.get(d.die_source, d.die_source))
-        if getattr(self, '_art_skip', ''):
-            tip.append('· 为什么没贴图案：' + self._art_skip)
+        tip.append('· 3D 画的是结构：白盒 + 刀线（裁切实线 / 压痕虚线 / 糊口点线），'
+                   '有彩稿时按面贴图——图案先按识别盒型时的对齐关系落进刀版坐标，'
+                   '再跟着面板一起折，所以每个面取到的都是它自己那一块')
+        extra = d.struct_die()
+        if extra is not None:
+            if d.own_fold:
+                tip.append('· 展开图里橙色那 %d 段是软件补的压痕：客户稿没画面板之间的'
+                           '折线，按它自己已有的压痕位置补齐，3D 才折得起来；'
+                           '图案不裁不缩，按原坐标贴在各个面上' % len(extra.segments))
+            else:
+                tip.append('· 展开图里橙色那套是软件补的刀版（%d 段）：彩稿只画了外轮廓、'
+                           '没画面板压痕，按「%s」补齐后 3D 才折得起来'
+                           % (len(extra.segments), KIND_NAMES.get(d.kind, d.kind)))
         if approx:
             tip.append('· 为什么不是真折叠：' + approx)
         if m.get('parts', 1) > 1:
@@ -719,6 +1019,9 @@ class ClientPage(QWidget):
 
     def _refresh_stats(self):
         d = self.doc
+        self.lbl_region.setText(d.region_label())
+        if self.compact:
+            return
         self.stat_page_val.setText(str(d.page_count) if d.page_count else '—')
         if d.page_count:
             self.stat_page_note.setText('第 %d 页' % (d.page + 1))
@@ -730,8 +1033,10 @@ class ClientPage(QWidget):
             'vector': '段 · 自动识别（描边）',
             'raster': '段 · 自动识别（轮廓）',
         }.get(d.die_source, '段') if d.die else '没有刀线')
-        self.lbl_region.setText(d.region_label() if d.kind else '整页')
-        if d.kind:
+        if d.own_fold:
+            self.stat_box_val.setText('客户刀版')
+            self.stat_box_note.setText('按彩稿自己的刀版折')
+        elif d.kind:
             self.stat_box_val.setText('%g×%g×%g' % (d.L, d.W, d.H))
             self.stat_box_note.setText(KIND_NAMES.get(d.kind, d.kind))
         else:

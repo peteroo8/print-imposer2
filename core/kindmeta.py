@@ -9,8 +9,8 @@ from .dieline import KIND_NAMES, KIND_LIST
 # (组号, 组名, 说明, 含有的盒型 key)
 # 顺序即 UI 显示顺序；组内顺序即按钮顺序。
 GROUPS = [
-    ('food', '食品餐饮', '披萨 / 汉堡 / 薯条 / 蛋糕 / 外卖 / 杯托',
-     ['pizza', 'burger', 'fries', 'cakebox', 'takeout', 'cupholder']),
+    ('food', '食品餐饮', '披萨 / 汉堡 / 薯条 / 蛋糕 / 外卖 / 平顶手提 / 杯托',
+     ['pizza', 'burger', 'fries', 'cakebox', 'takeout', 'flattop', 'cupholder']),
     ('ship', '电商快递', '飞机盒 / 拉链盒 / 平口箱',
      ['mailer', 'zip', 'rsc']),
     ('tube', '管式锁底', '双插 / 侧插 / 翻盖 / 糊底 / 自动锁底 / 1-2-3 锁底',

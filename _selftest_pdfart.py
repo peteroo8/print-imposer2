@@ -147,57 +147,33 @@ check(len(s) == 1 and s[0][4] == LINE_CREASE,
 print('[PASS] 压痕识别：实线→刀线 · 虚线→压痕 · crease 专色→压痕')
 
 
-# ── 6. 3D 贴图 ──────────────────────────────────────
+# ── 6. 3D 画的是结构：白盒 + 刀线，不再贴图案 ─────────
 from PySide6.QtWidgets import QApplication  # noqa: E402
-from PySide6.QtGui import QImage  # noqa: E402
 
 app = QApplication.instance() or QApplication([])
-from PIL import Image  # noqa: E402
-from core.pdfart import Art  # noqa: E402
 from ui.preview3d import BoxPreview, build_model_from_dieline  # noqa: E402
 
 g3 = box('rsc', 120, 80, 60)
 model = build_model_from_dieline(g3)
 check(model['exact'] is True, 'rsc 应能按刀版折起')
 check(len(model['faces']) >= 6, '面板太少，折不起来：%d' % len(model['faces']))
-
-PPM = 2.0
-img_r = Image.new('RGB', (int(g3.width * PPM), int(g3.height * PPM)), (210, 30, 40))
-art_r = Art(img_r, g3.bounds[0], g3.bounds[1], g3.width, g3.height, PPM, 50.8, 0, 'test')
-
-v = BoxPreview()
-v.resize(520, 460)
-v.set_model(model)
-v.setArt(art_r)
-v._auto = False
-v.show()
+check(not hasattr(BoxPreview, 'setArt'), '3D 预览不该再有贴图接口')
+_n_lines = sum(len(v) for v in (model.get('plines') or {}).values())
+check(_n_lines >= len(g3.segments), '折起来的面上应有刀线：%d 段（刀版 %d 段）'
+      % (_n_lines, len(g3.segments)))
+_v = BoxPreview()
+_v.resize(520, 460)
+_v.set_model(model)
+_v._auto = False
+_v.show()
 app.processEvents()
+check(len(_v._order) == len(_v._faces), '面板索引没跟上（order %d / faces %d）'
+      % (len(_v._order), len(_v._faces)))
+check(sum(len(_v._face_lines(_i, _v.layout())) for _i in range(len(_v._faces))) >= _n_lines,
+      '画到屏幕上的刀线比面板上的还少')
+print('[PASS] 3D 结构预览：%d 个面带 %d 段刀线，不贴图案'
+      % (len(model['faces']), _n_lines))
 
-
-def _red_px(widget):
-    qimg = widget.grab().toImage().convertToFormat(QImage.Format_RGB888)
-    bpl = qimg.bytesPerLine()
-    data = bytes(qimg.constBits())
-    n = 0
-    for y in range(0, qimg.height(), 2):
-        row = data[y * bpl:(y + 1) * bpl]
-        for x in range(0, qimg.width(), 2):
-            i = x * 3
-            if i + 2 < len(row) and row[i] > 120 and row[i + 1] < 110 and row[i + 2] < 110:
-                n += 1
-    return n
-
-
-red_on = _red_px(v)
-check(len(v._order) == len(v._faces), '面板索引没跟上（order %d / faces %d）'
-      % (len(v._order), len(v._faces)))
-check(red_on > 1500, '贴图后应有大量红色像素，实际只有 %d' % red_on)
-v.setArt(None)
-app.processEvents()
-red_off = _red_px(v)
-check(red_off < red_on * 0.05, '清掉图案后不该还有红色（%d → %d）' % (red_on, red_off))
-print('[PASS] 3D 贴图：%d 个面全部命中纹理（红色像素 %d → 清空后 %d）'
-      % (len(v._faces), red_on, red_off))
 
 
 # ── 7. 无来源文件的刀版不取图案 ─────────────────────

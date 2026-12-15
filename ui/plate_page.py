@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QLineEdit, QComboBox, QCheckBox, QGroupBox, QFileDialog, QMessageBox,
     QScrollArea, QButtonGroup, QSpinBox, QDoubleSpinBox,
-    QInputDialog, QSplitter, QSizePolicy,
+    QInputDialog, QSplitter, QSizePolicy, QTabWidget,
 )
 from PySide6.QtCore import Qt, QSize, Signal, QTimer
 
@@ -18,10 +18,10 @@ from core import appdata
 from core import selfcheck
 from core.params import schema_for, resolve, effective_outer
 from core.ai_import import import_dieline, page_list
-from core.pdfout import export_dieline
 from core.dxfout import export_dxf
 from core.cf2out import export_cf2
 from ui.preview3d import show_preview
+from ui.client_page import ClientPage
 from core.validate import validate
 from ui.canvas import DielineCanvas
 from ui import theme
@@ -99,6 +99,14 @@ class PlatePage(QWidget):
         root = QHBoxLayout(body)
         root.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(body, 1)
+
+        self.work_tabs = QTabWidget()
+        self.work_tabs.setDocumentMode(True)
+        root.addWidget(self.work_tabs)
+        die_workspace = QWidget()
+        die_layout = QVBoxLayout(die_workspace)
+        die_layout.setContentsMargins(0, 0, 0, 0)
+        self.work_tabs.addTab(die_workspace, '参数化制版')
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -361,11 +369,10 @@ class PlatePage(QWidget):
                                '折叠滑杆可从平摊拖到成型 · 拖拽旋转 · 滚轮缩放 · 双击复位')
         self.btn_3d.clicked.connect(self.preview_3d)
         rb.addWidget(self.btn_3d)
-        # 只导刀线：客户稿的图案与 3D 不再挂在这一页（见「客户稿 3D」页）
         self.btn_import = QPushButton('导入客户刀版')
         self.btn_import.setToolTip(
-            '读客户 PDF / AI 里的 dao / Die cut 专色刀线层，转成可拼版、可导出的刀版。\n'
-            '只取刀线，不取彩稿；要看客户彩稿和 3D 效果，请到「客户稿 3D」页')
+            '优先读取客户 PDF / AI 里的 dao / Die cut 专色刀线层。\n'
+            '没有专色层时自动打开「客户稿识别」，从彩稿提取刀线、识别盒型并预览 3D')
         self.btn_import.clicked.connect(self.import_die_file)
         rb.addWidget(self.btn_import)
 
@@ -386,7 +393,12 @@ class PlatePage(QWidget):
         splitter.setStretchFactor(1, 4)
         splitter.setStretchFactor(2, 2)
         splitter.setSizes([180, 620, 320])
-        root.addWidget(splitter)
+        die_layout.addWidget(splitter)
+
+        self.client_workspace = ClientPage(self, compact=True)
+        self.client_workspace.applied_to_plate.connect(
+            lambda: self.work_tabs.setCurrentIndex(0))
+        self.work_tabs.addTab(self.client_workspace, '客户稿识别')
 
     # ── AI 助手联动 ──────────────────────────────
     def _ai_done(self, g, desc):
@@ -397,6 +409,24 @@ class PlatePage(QWidget):
         self._build_param_panel(g)
         self._set_dieline(g, fit=True)
         self.check_label.setText('AI 生成：' + desc)
+
+    def apply_recognized_die(self, g, kind=None, dims=None, source=''):
+        """接收客户稿工作区的识别结果，回到可编辑、可导出的制版画板。"""
+        if kind and dims:
+            self.current_kind = kind
+            for k, b in self.kind_buttons.items():
+                b.setChecked(k == kind)
+            self._build_param_panel(g)
+            self._set_dieline(g, fit=True)
+            self.check_label.setText(
+                '客户稿识别：%s\n已按 %s %g×%g×%g mm 生成参数化刀版，可继续改尺寸和导出。'
+                % (source or '客户稿', KIND_NAMES.get(kind, kind), *dims))
+        else:
+            self._clear_kind()
+            self._set_dieline(g, fit=True)
+            self.check_label.setText(
+                '客户稿识别：%s\n已应用客户刀版（%d 段），可继续编辑、自检和导出。'
+                % (source or '客户稿', len(g.segments)))
 
     # ── 参数化盒型 ──────────────────────────────
     def select_kind(self, kind):
@@ -922,14 +952,9 @@ class PlatePage(QWidget):
             self._refresh_custom_combo()
             self.check_label.setText('已删除本机版式「%s」。' % name)
 
-    # ── 导入客户刀版（只取 dao / Die cut 刀线层）──────
+    # ── 导入客户刀版 ──────────────────────────────
     def import_die_file(self):
-        """导入客户的 PDF / AI 刀线。
-
-        只认专色刀线层（dao / Die cut / 刀模……）：刀线要拿去拼版、导出、开刀模，
-        必须是真的几何，不能猜。稿子里没有刀线层时如实说，并把用户引到
-        「客户稿 3D」页——那边能看整页彩稿，也能套盒型看立体效果。
-        """
+        """优先导入专色刀线层；没有专色层时转客户稿自动识别。"""
         path, _ = QFileDialog.getOpenFileName(
             self, '导入客户刀版', '',
             'PDF / Illustrator (*.pdf *.ai);;所有文件 (*.*)')
@@ -949,11 +974,10 @@ class PlatePage(QWidget):
             return
         die_pages = [p for p in pages if p['has_die']]
         if not die_pages:
-            QMessageBox.information(
-                self, '没有刀线层',
-                '这份稿子里没有 dao / Die cut 专色刀线层，导不出刀线。\n\n'
-                '· 要看客户的彩稿：到「客户稿 3D」页打开它，整页彩稿能看全；\n'
-                '· 要生产用的刀线：从左侧选一个盒型改尺寸，或用画板照着描。')
+            self.work_tabs.setCurrentIndex(1)
+            if self.client_workspace.open_file(path):
+                self.client_workspace.status_hint(
+                    '没有专色刀线层，已转为从彩稿自动识别刀线和盒型')
             return
         idx = self._choose_page(path, pages)
         if idx is None:
@@ -1122,6 +1146,7 @@ class PlatePage(QWidget):
                                               self.dieline.name + '_刀版.pdf', 'PDF (*.pdf)')
         if path:
             try:
+                from core.pdfout import export_dieline   # 延迟导入：reportlab 只在导出时用
                 export_dieline(path, self.dieline)
             except OSError as ex:
                 self._export_failed(ex)

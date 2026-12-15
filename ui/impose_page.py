@@ -11,8 +11,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QSize
 
 from core.dieline import Dieline, Seg, LINE_CUT
-from core.impose import layout, recommend, PAPERS, PRESSES, paper_fits_press, sheets_needed, preflight, nested_layout
-from core.pdfout import export_impose
+from core.impose import layout, recommend, PAPERS, PRESSES, paper_fits_press, sheets_needed, preflight, nested_layout, printable_rect
 from ui.impose_canvas import ImposeCanvas, rot_angle
 from ui import theme
 from ui.icons import icon as _icon
@@ -77,6 +76,18 @@ class ImposePage(QWidget):
         qform.addRow('产品长 (mm)', self.ed_prod_w)
         qform.addRow('产品宽 (mm)', self.ed_prod_h)
         qform.addRow('数量 (个)', self.ed_qty)
+        self.ed_pw = QLineEdit('')
+        self.ed_ph = QLineEdit('')
+        self.ed_pw.setPlaceholderText('实际采购纸宽 mm')
+        self.ed_ph.setPlaceholderText('实际采购纸高 mm')
+        self.ed_pw.setToolTip('特殊纸张直接填实际采购纸的外形尺寸；留空则使用标准纸张。\n'
+                              '系统仍按下方机台边距和叼口计算可印刷区')
+        self.ed_ph.setToolTip('特殊纸张直接填实际采购纸的外形尺寸；留空则使用标准纸张。\n'
+                              '系统仍按下方机台边距和叼口计算可印刷区')
+        qform.addRow('特殊纸宽 (mm)', self.ed_pw)
+        qform.addRow('特殊纸高 (mm)', self.ed_ph)
+        for e in (self.ed_pw, self.ed_ph):
+            e.textChanged.connect(self._on_custom_size)
         # 制版联动：勾选后不再手填尺寸，直接吃制版页当前盒型的展开尺寸并跟随改动
         self.chk_use_plate = QCheckBox('跟随制版页盒型')
         self.chk_use_plate.setToolTip('勾选后不用手填尺寸：用制版页当前盒型的展开尺寸拼版，\n'
@@ -114,7 +125,7 @@ class ImposePage(QWidget):
         quick_btns = QHBoxLayout()
         self.btn_quick = QPushButton('生成拼版图')
         self.btn_quick.setProperty('Primary', True)
-        self.btn_quick.clicked.connect(self.calc)
+        self.btn_quick.clicked.connect(lambda: self.calc())
         quick_btns.addWidget(self.btn_quick)
         self.btn_export = QPushButton('输出拼版 PDF')
         self.btn_export.clicked.connect(self.export)
@@ -148,14 +159,7 @@ class ImposePage(QWidget):
         self.paper.setToolTip('纸张规格；选「自定义…」可以填自己裁切后的纸尺寸（宽×高，mm）')
         self.paper.currentTextChanged.connect(self._on_paper_changed)
         form.addRow('纸张', self.paper)
-        # 自定义纸：自己裁多大的纸就填多大。填了有效数字自动切到「自定义…」，不用先去下拉里找
-        self.ed_pw = QLineEdit('')
-        self.ed_ph = QLineEdit('')
-        for e, ph in ((self.ed_pw, '宽 mm'), (self.ed_ph, '高 mm')):
-            e.setPlaceholderText(ph)
-            e.textChanged.connect(self._on_custom_size)
-        form.addRow('裁切宽 (mm)', self.ed_pw)
-        form.addRow('裁切高 (mm)', self.ed_ph)
+        # 自定义纸尺寸已移到快速出图区；这里只保留标准纸选择和最小裁切按钮
         self.btn_minp = QPushButton('按这版裁到最小')
         self.btn_minp.setToolTip('按当前这版盒位把纸裁到最小：只留边距与叼口，宽高一次填好\n'
                                  '（先排好版再点，裁完会自动重排并核对盒位数没变少）')
@@ -198,7 +202,7 @@ class ImposePage(QWidget):
         adv_lay.addWidget(grp2)
 
         self.btn_calc = QPushButton('重新拼版')
-        self.btn_calc.clicked.connect(self.calc)
+        self.btn_calc.clicked.connect(lambda: self.calc())
         adv_lay.addWidget(self.btn_calc)
         self.btn_auto = QPushButton('恢复自动排布')
         self.btn_auto.clicked.connect(self.auto_layout)
@@ -220,7 +224,19 @@ class ImposePage(QWidget):
 
         # ── 右：画板 + 比选表 ──
         right = QVBoxLayout()
-        right.addWidget(QLabel('大版画板（滚轮缩放 · 拖拽平移 · 点选盒位拖动微调 · 右键菜单）'))
+        canvas_bar = QHBoxLayout()
+        canvas_bar.setContentsMargins(0, 0, 0, 0)
+        canvas_bar.addWidget(QLabel('大版画板（滚轮缩放 · 拖拽平移 · 点选盒位拖动微调 · 右键菜单）'))
+        canvas_bar.addStretch(1)
+        self.btn_reset = QPushButton('一键归位')
+        self.btn_reset.setToolTip('所有盒位回到自动排布位置，并清除删除和锁定；保留排法本身的旋转/调头')
+        self.btn_reset.clicked.connect(self.reset_positions)
+        canvas_bar.addWidget(self.btn_reset)
+        self.btn_nest = QPushButton('一键插拼混拼')
+        self.btn_nest.setToolTip('自动切换到插拼排法，清除手动行列、盒位偏移/删除/锁定及单独旋转；能多放盒位才采用，没有收益时恢复普通自动排布并提示')
+        self.btn_nest.clicked.connect(self.use_nested_layout)
+        canvas_bar.addWidget(self.btn_nest)
+        right.addLayout(canvas_bar)
         self.canvas = ImposeCanvas()
         self.canvas.on_select = self._on_select
         self.canvas.on_move = self._on_move
@@ -464,8 +480,7 @@ class ImposePage(QWidget):
                 self._nest_note = '插拼没有多放盒位（咬合后行距收不紧或列数不变），已按普通排法'
         if r is None:
             # 放不下必须说出来，不能点了按钮没反应
-            msg = ('产品 %g×%g mm 加上出血后放不进「%s」(%d×%d mm)。\n'
-                   '请换更大的纸张，或减小出血 / 手动行列数。' % (g.width, g.height, self.paper.currentText(), sw, sh))
+            msg = self._fit_failure_message(g, sw, sh, kw)
             if warn:
                 QMessageBox.warning(self, '放不下', msg)
             else:
@@ -479,17 +494,69 @@ class ImposePage(QWidget):
             return None
         if keep_edits and self.result and r:
             if self._same_layout(self.result, r):
-                # 同一套版：按原始格位匹配，保留手动微调与锁定
+                # 同一套版：按原始格位匹配，保留手动旋转、微调、锁定与删除
                 old = {(p.x, p.y): p for p in self.result.placements}
                 for p in r.placements:
                     key = (p.x, p.y)
                     if key in old:
                         op = old[key]
+                        p.rotated, p.flip, p.w, p.h = op.rotated, op.flip, op.w, op.h
                         p.dx, p.dy, p.locked, p.removed = op.dx, op.dy, op.locked, op.removed
             elif any(p.dx or p.dy or p.removed for p in self.result.placements):
                 # 纸张/行列/排法变了：旧偏移对应的邻位已经不存在，硬套上去只会压位，直接丢掉
                 self._edits_note = '版面已重排，旧的手动偏移/删除已清除'
         return r
+
+    def _fit_failure_message(self, g, sheet_w, sheet_h, prm):
+        bleed = max(0.0, float(prm.get('bleed', 3) or 0))
+        margin = max(0.0, float(prm.get('margin', 8) or 0))
+        gripper = max(0.0, float(prm.get('gripper', 12) or 0))
+        edge = prm.get('gripper_edge', 'bottom')
+        item_w, item_h = g.width + 2 * bleed, g.height + 2 * bleed
+        x0, y0, x1, y1 = printable_rect(sheet_w, sheet_h, margin, gripper, edge)
+        avail_w, avail_h = max(0.0, x1 - x0), max(0.0, y1 - y0)
+        rotated = bool(prm.get('rotate'))
+        manual = rotated or prm.get('cols') is not None or prm.get('rows') is not None
+        orientations = ([(item_h, item_w)] if rotated else [(item_w, item_h)]) if manual \
+            else [(item_w, item_h), (item_h, item_w)]
+        single_fits = any(w <= avail_w + 1e-9 and h <= avail_h + 1e-9
+                          for w, h in orientations)
+        lines = [
+            '产品 %g×%g mm，加四边 %g mm 出血后需 %g×%g mm，放不进当前纸张。'
+            % (g.width, g.height, bleed, item_w, item_h),
+            '当前纸张 %g×%g mm；扣除四周边距 %g mm 和%s边叼口 %g mm 后，'
+            '可印刷区只有 %g×%g mm。'
+            % (sheet_w, sheet_h, margin, EDGE_NAME.get(edge, edge), gripper,
+               avail_w, avail_h),
+        ]
+        if single_fits:
+            lines.append('单个盒位其实放得下，是手动行列数超过了可印刷区；请减少行列，或点「恢复自动排布」。')
+            return '\n'.join(lines)
+        need_w, need_h = (item_h, item_w) if rotated else (item_w, item_h)
+        min_w = need_w + 2 * margin + (gripper if edge in ('left', 'right') else 0)
+        min_h = need_h + 2 * margin + (gripper if edge in ('top', 'bottom') else 0)
+        lines.append('按当前参数，%s单盒至少需要约 %g×%g mm 的纸张；%s'
+                     % ('旋转 90° 后，' if rotated else '', min_w, min_h,
+                        '自动旋转也放不下。' if not manual else '当前旋转方向放不下。'))
+
+        def max_margin(grip):
+            values = []
+            for w, h in orientations:
+                extra_w = sheet_w - w - (grip if edge in ('left', 'right') else 0)
+                extra_h = sheet_h - h - (grip if edge in ('top', 'bottom') else 0)
+                values.append(min(extra_w, extra_h) / 2)
+            return max(values)
+
+        margin_with_grip = max_margin(gripper)
+        margin_without_grip = max_margin(0)
+        if margin_with_grip >= 0:
+            lines.append('若保持当前叼口，四边统一边距最多约 %g mm。' % margin_with_grip)
+            if gripper > 0 and margin_without_grip > margin_with_grip + 1e-9:
+                lines.append('若叼口可为 0，四边统一边距最多约 %g mm。' % margin_without_grip)
+        else:
+            lines.append('即使边距和叼口都为 0，这张纸也放不下单个盒位。')
+        lines.append('请换更大的纸张，或减小出血 / 边距 / 叼口。')
+        return '\n'.join(lines)
 
     @staticmethod
     def _same_layout(a, b):
@@ -504,8 +571,8 @@ class ImposePage(QWidget):
                 return False
         return True
 
-    def calc(self):
-        r = self._build_result(keep_edits=True)
+    def calc(self, keep_edits=True):
+        r = self._build_result(keep_edits=keep_edits)
         if not r:
             return
         self.result = r
@@ -529,7 +596,17 @@ class ImposePage(QWidget):
         self.ed_cols.clear()
         self.ed_rows.clear()
         self.chk_rot.setChecked(False)
-        self.calc()
+        self.calc(keep_edits=False)
+
+    def use_nested_layout(self):
+        self.arrange.setCurrentText('插拼（自动调头）')
+        self.auto_layout()
+        if not self.result:
+            return
+        if self.result.params.get('nest'):
+            self.sel_label.setText('已一键插拼混拼：恢复自动嵌套排布，手工偏移、删除、锁定和单独旋转已清除。')
+        else:
+            self.sel_label.setText('当前刀线插拼不能多放盒位，已恢复普通自动排布并清除手工散排。')
 
     def reset_positions(self):
         if not self.result:
@@ -537,7 +614,10 @@ class ImposePage(QWidget):
         for p in self.result.placements:
             p.dx = p.dy = 0.0
             p.removed = False
+            p.locked = False
+        self.canvas.selected = None
         self.canvas.update()
+        self.sel_label.setText('已一键归位：所有盒位回到自动位置，删除和锁定已清除。')
         self._show_summary()
 
     def _refresh_table(self):
@@ -584,7 +664,8 @@ class ImposePage(QWidget):
         if g is None or self.result is None:
             return
         press_name = self.press.currentText()
-        cur_per = self.result.sheet_w * self.result.sheet_h / max(1, len(self.result.active()))
+        active_count = max(1, len(self.result.active()))
+        cur_per = self.result.sheet_w * self.result.sheet_h / active_count
         best = None
         for x in recommend(g.width, g.height, num_qty(self.ed_qty), waste=self._waste(), **self._params()):
             sw, sh = x['sheet']
@@ -595,6 +676,13 @@ class ImposePage(QWidget):
             p = sw * sh / max(1, x['count'])
             if best is None or p < best[0]:
                 best = (p, x)
+        mini = self._min_sheet()
+        if mini and paper_fits_press(mini[0], mini[1], press_name) \
+                and mini[0] * mini[1] < self.result.sheet_w * self.result.sheet_h - 1e-6:
+            mini_per = mini[0] * mini[1] / active_count
+            if mini_per < cur_per * 0.995 and (best is None or mini_per < best[0]):
+                self.use_min_paper()
+                return
         if best is None or best[0] >= cur_per * 0.995:
             self.calc()
             self.summary.setText(self.summary.text() + '\n（已经是最省：没有更省的标准纸%s）'
@@ -755,14 +843,31 @@ class ImposePage(QWidget):
             if best_any is None or p < best_any[0]:
                 best_any = (p, x)
 
+        mini = self._min_sheet(r)
+        custom_best = None
+        if mini and paper_fits_press(mini[0], mini[1], press_name) \
+                and mini[0] * mini[1] < r.sheet_w * r.sheet_h - 1e-6:
+            custom_best = (mini[0] * mini[1] / len(active), mini)
+        best_choice = None
+        if best_ok is not None and (custom_best is None or best_ok[0] <= custom_best[0]):
+            best_choice = ('standard', best_ok)
+        elif custom_best is not None:
+            best_choice = ('custom', custom_best)
+
         blank = 1 - len(active) * g.width * g.height / (r.sheet_w * r.sheet_h)
         txt = '纸面积：单件 %.3f m²（纸 %g×%g，空白 %.0f%%）' % (
             per / 1e6, r.sheet_w, r.sheet_h, blank * 100)
 
-        if best_ok is not None and best_ok[0] < per * 0.97:
-            txt += '　｜　换「%s」%d 个/版 → 单件 %.3f m²，省 %.0f%%（点比选表那一行）' % (
-                best_ok[1]['paper'], best_ok[1]['count'], best_ok[0] / 1e6,
-                (1 - best_ok[0] / per) * 100)
+        if best_choice is not None and best_choice[1][0] < per * 0.97:
+            kind, (best_per, data) = best_choice
+            if kind == 'custom':
+                txt += '　｜　换「自定义最小 %d×%d」%d 个/版 → 单件 %.3f m²，省 %.0f%%（点「换最省纸」）' % (
+                    data[0], data[1], len(active), best_per / 1e6,
+                    (1 - best_per / per) * 100)
+            else:
+                txt += '　｜　换「%s」%d 个/版 → 单件 %.3f m²，省 %.0f%%（点「换最省纸」）' % (
+                    data['paper'], data['count'], best_per / 1e6,
+                    (1 - best_per / per) * 100)
         elif best_any is not None and best_any[0] < per * 0.97:
             # 有更省的纸，但上不了当前机型：这是用户最容易被蒙住的一步，必须点名
             x = best_any[1]
@@ -833,7 +938,7 @@ class ImposePage(QWidget):
         except ValueError:
             self.stat_sheets_val.setText('—')
         # 出片前检查：会出废品的问题必须让用户在导出前看到
-        errors, notes = preflight(r)
+        errors, notes = preflight(r, self._dieline.segments, origin=self._origin)
         if getattr(self, '_edits_note', ''):
             notes = [self._edits_note] + list(notes)
         if errors:
@@ -884,7 +989,7 @@ class ImposePage(QWidget):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if go != QMessageBox.Yes:
                 return
-        errors, _notes = preflight(self.result)
+        errors, _notes = preflight(self.result, self._dieline.segments, origin=self._origin)
         if errors:
             go = QMessageBox.warning(
                 self, '出片前检查发现问题',
@@ -898,6 +1003,7 @@ class ImposePage(QWidget):
         g = self._dieline
         segs = g.segments
         try:
+            from core.pdfout import export_impose        # 延迟导入：reportlab 只在导出时用
             export_impose(path, self.result, lambda iw, ih: segs, sw, sh, origin=self._origin)
         except OSError as ex:
             # 最常见：目标文件正被别的程序打开占用
