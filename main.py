@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """拼版设计工坊：按项目 → 设计 → 拼版 → 报价组织的桌面工作流。"""
 import datetime
+import os
 import sys
 
 from PySide6.QtWidgets import (
@@ -8,7 +9,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QPushButton, QButtonGroup, QWidget, QSizePolicy,
 )
 from PySide6.QtGui import QFont, QIcon
-from PySide6.QtCore import Qt, QSize
+from PySide6.QtCore import Qt, QSize, QEvent
 
 from ui import theme, icons
 from ui.plate_page import PlatePage
@@ -27,7 +28,8 @@ PAGES = (
 )
 PAGE_TITLES = {k: t for k, t, _i, _h in PAGES}
 PAGE_HINTS = {k: h for k, _t, _i, h in PAGES}
-VERSION = 'v3.0'
+VERSION = 'v3.1'
+CUSTOM_ARTWORK_EXTENSIONS = {'.pdf', '.ai', '.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff'}
 
 
 class NavItem(QPushButton):
@@ -51,6 +53,7 @@ class Workbench(QMainWindow):
         self.nav_collapsed = False
         self.current_key = 'home'
         self.setWindowTitle('拼版设计工坊  %s' % VERSION)
+        self.setAcceptDrops(True)
         self.setWindowIcon(QIcon(icons.pixmap('plate', '#ffffff', 32, badge=theme.ACCENT)))
         screen = QApplication.primaryScreen().availableGeometry()
         self.resize(min(1440, max(1040, screen.width() - 40)),
@@ -90,6 +93,24 @@ class Workbench(QMainWindow):
         root.addWidget(self.stack, 1)
         root.addWidget(self._build_statusbar())
         self.setCentralWidget(central)
+
+        # 文件拖到窗口任意位置时显示明确的落点提示；导入由下面的事件过滤器统一处理。
+        self.drop_overlay = QFrame(central)
+        self.drop_overlay.setObjectName('FileDropOverlay')
+        self.drop_overlay.setAttribute(Qt.WA_StyledBackground, True)
+        self.drop_overlay.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        overlay_layout = QVBoxLayout(self.drop_overlay)
+        overlay_layout.setAlignment(Qt.AlignCenter)
+        overlay_title = QLabel('松开鼠标，导入客户稿')
+        overlay_title.setObjectName('FileDropTitle')
+        overlay_subtitle = QLabel('支持 PDF · AI · PNG · JPG · TIFF')
+        overlay_subtitle.setObjectName('FileDropSubtitle')
+        overlay_layout.addWidget(overlay_title, 0, Qt.AlignCenter)
+        overlay_layout.addWidget(overlay_subtitle, 0, Qt.AlignCenter)
+        self.drop_overlay.setGeometry(central.rect())
+        self.drop_overlay.hide()
+        for widget in self.findChildren(QWidget):
+            widget.installEventFilter(self)
 
         theme.center_combos(self)
         theme.center_forms(self)
@@ -177,6 +198,78 @@ class Workbench(QMainWindow):
 
     def notify(self, text):
         self.status_label.setText(text)
+
+    @staticmethod
+    def _artwork_paths(mime):
+        if not mime.hasUrls():
+            return []
+        paths = []
+        for url in mime.urls():
+            path = url.toLocalFile()
+            if path and os.path.isfile(path) and os.path.splitext(path)[1].lower() in CUSTOM_ARTWORK_EXTENSIONS:
+                paths.append(path)
+        return paths
+
+    def eventFilter(self, watched, event):
+        # 主窗口接受文件拖放；过滤器让拖动经过工具栏和页面子控件时也能显示提示。
+        if event.type() == QEvent.DragEnter:
+            if self._artwork_paths(event.mimeData()):
+                self.drop_overlay.setGeometry(self.centralWidget().rect())
+                self.drop_overlay.show()
+                self.drop_overlay.raise_()
+                event.acceptProposedAction()
+                return True
+        elif event.type() == QEvent.DragMove:
+            if self._artwork_paths(event.mimeData()):
+                event.acceptProposedAction()
+                return True
+        elif event.type() == QEvent.DragLeave:
+            self.drop_overlay.hide()
+            event.accept()
+            return True
+        elif event.type() == QEvent.Drop:
+            paths = self._artwork_paths(event.mimeData())
+            self.drop_overlay.hide()
+            if paths:
+                event.acceptProposedAction()
+                self._open_dropped_artwork(paths)
+                return True
+        return super().eventFilter(watched, event)
+
+    def dragEnterEvent(self, event):
+        if self._artwork_paths(event.mimeData()):
+            self.drop_overlay.setGeometry(self.centralWidget().rect())
+            self.drop_overlay.show()
+            self.drop_overlay.raise_()
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self.drop_overlay.hide()
+        event.accept()
+
+    def dropEvent(self, event):
+        paths = self._artwork_paths(event.mimeData())
+        self.drop_overlay.hide()
+        if paths:
+            event.acceptProposedAction()
+            self._open_dropped_artwork(paths)
+        else:
+            event.ignore()
+
+    def _open_dropped_artwork(self, paths):
+        if len(paths) > 1:
+            self.notify('一次拖入一份客户稿；请重新拖入要查看的文件')
+            return
+        self.show_page('client')
+        if self.client.open_file(paths[0]):
+            self.notify('已导入客户稿：%s' % os.path.basename(paths[0]))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, 'drop_overlay'):
+            self.drop_overlay.setGeometry(self.centralWidget().rect())
 
     def show_page(self, key):
         if key not in self.page_map:

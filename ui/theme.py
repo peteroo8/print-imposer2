@@ -197,6 +197,14 @@ QFrame#WorkflowCard QLabel {{ background: transparent; }}
 #WorkflowFooter {{ color: {TEXT_SUB}; font-size: 12px; }}
 #InputCaption {{ color: {TEXT_SUB}; font-size: 11px; }}
 QLabel#StepNum {{ background: {ACCENT_SOFT}; color: {ACCENT}; border-radius: 11px; font-size: 12px; font-weight: 700; }}
+#DropInlineHint {{ color: #147f6c; font-size: 10px; }}
+QFrame#ArtworkDropHint {{ background: #effaf7; border: 1px dashed #6bcab4; border-radius: 8px; }}
+QFrame#ArtworkDropHint QLabel {{ background: transparent; }}
+#ArtworkDropTitle {{ color: #147f6c; font-size: 12px; font-weight: 700; }}
+#ArtworkDropFormat {{ color: {TEXT_SUB}; font-size: 10px; }}
+QFrame#FileDropOverlay {{ background: rgba(20, 47, 63, 205); border: 3px dashed #35c4a1; border-radius: 18px; }}
+#FileDropTitle {{ color: white; font-size: 25px; font-weight: 700; background: transparent; }}
+#FileDropSubtitle {{ color: #ccebe4; font-size: 14px; background: transparent; }}
 #Greeting {{ color: {TEXT}; font-size: 18px; font-weight: 700; }}
 #GreetingSub {{ color: {TEXT_SUB}; font-size: 12px; }}
 #CardTitle {{ color: {TEXT}; font-size: 14px; font-weight: 700; }}

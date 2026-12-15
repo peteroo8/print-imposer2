@@ -344,6 +344,10 @@ class ClientPage(QWidget):
                                  '刀线层（dao / Die cut 专色）有就一起叠上，没有也能看彩稿')
         self.btn_open.clicked.connect(lambda: self.open_file())
         fl.addWidget(self.btn_open)
+        drop_note = QLabel('也可将客户稿拖到软件任意位置')
+        drop_note.setObjectName('DropInlineHint')
+        drop_note.setWordWrap(True)
+        fl.addWidget(drop_note)
         self.lbl_file = QLabel('还没有打开稿件')
         self.lbl_file.setWordWrap(True)
         self.lbl_file.setProperty('Sub', True)
@@ -1059,4 +1063,3 @@ class ClientPage(QWidget):
             win.notify(text)
         else:
             self.info.setText(text)
-
