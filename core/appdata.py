@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """应用数据位置：自定义版式、界面状态这类「用户自己攒下来的东西」。
 
-为什么不放 ~/.printworkbench_*.json：本机要求所有文件都在 D 盘，数据跟着
-程序走——备份或整目录搬迁时不会漏在 C 盘用户目录里。
+默认把运行数据放在程序目录的 data/ 下，便于备份和随程序迁移；不依赖固定盘符。
+旧版用户目录中的文件仍会在首次读取时迁移到新位置。
 
 目录顺序：
   1. 环境变量 PRINTWB_HOME（自检、绿色版/移动盘部署用）
@@ -124,8 +124,8 @@ def _retire(path):
 def migrate_list(old_path, new_path, key='name'):
     """把旧位置的列表数据搬到新位置，返回搬过去的条数。
 
-    新文件已存在时按 key 合并，新文件里已有的条目优先——用户在新位置存过
-    同名版式时，不能拿旧文件覆盖掉它。
+    新文件结构有效时按 key 合并，新文件里已有的条目优先——用户在新位置存过
+    同名版式时，不能拿旧文件覆盖掉它。新文件损坏或结构错误时不覆盖，也不迁走旧文件。
     """
     if not os.path.exists(old_path):
         return 0
@@ -136,11 +136,18 @@ def migrate_list(old_path, new_path, key='name'):
         old = [old]
     old = [d for d in old if isinstance(d, dict)]
     if os.path.exists(new_path):
-        cur = read_json(new_path, [])
+        cur = read_json(new_path, None)
+        # 新文件存在但损坏或结构不符时不要把它覆盖成旧数据：先让界面报出
+        # 新文件问题，并保留旧文件，用户可以手动恢复两边的数据。
         if not isinstance(cur, list):
-            cur = []
+            return 0
         have = {d.get(key) for d in cur if isinstance(d, dict)}
-        moved = [d for d in old if d.get(key) not in have]
+        moved = []
+        for d in old:
+            value = d.get(key)
+            if value not in have:
+                moved.append(d)
+                have.add(value)
         if moved:
             write_json_atomic(new_path, cur + moved)
     else:
@@ -162,3 +169,4 @@ def migrate_dict(old_path, new_path):
     write_json_atomic(new_path, old)
     _retire(old_path)
     return True
+

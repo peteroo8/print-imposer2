@@ -1,0 +1,6 @@
+PySide6
+Pillow
+pypdf
+pypdfium2
+reportlab
+

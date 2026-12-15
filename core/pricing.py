@@ -59,6 +59,11 @@ class QuoteResult:
     note: str = ''
 
 
+def _display_number(value):
+    """计价说明保留输入单价和毫米换算平方米所需的小数位。"""
+    return ('%.6f' % value).rstrip('0').rstrip('.')
+
+
 def calc(p: QuoteParams) -> QuoteResult:
     """按行业口径计算报价，返回分项明细。"""
     r = QuoteResult()
@@ -86,7 +91,7 @@ def calc(p: QuoteParams) -> QuoteResult:
     r.reams = round(sheets / 500.0, 3)
 
     r.lines.append(QuoteLine(
-        '用纸', '%s · %s · %d张/版 · %s' % (pinfo['name'], pinfo['sheet'], per,
+        '用纸', '%s · %s · %d件/版 · %s' % (pinfo['name'], pinfo['sheet'], per,
                                         '双面印' if sides == 2 else '单面印'),
         sheets, 'info'))
 
@@ -95,7 +100,7 @@ def calc(p: QuoteParams) -> QuoteResult:
         missing.append('纸张吨价')
         detail = '未填吨价（请填）· %d张' % sheets
     else:
-        detail = '%.3f令 × %.2f元/令（吨价%.0f）' % (r.reams, pinfo['ream_price'], tp)
+        detail = '%d张 × %.4f元/张' % (sheets, sheet_price)
     paper_cost = sheets * sheet_price
     r.lines.append(QuoteLine('纸张费', detail, round(paper_cost, 2)))
 
@@ -109,7 +114,8 @@ def calc(p: QuoteParams) -> QuoteResult:
         missing.append('色令价')
         detail = '%.3f色令 · 未填色令价（请填）' % color_reams
     else:
-        detail = '%.3f色令 × %.1f元 × %d色' % (color_reams, rate, total_colors)
+        # 色令数已包含面数和色数，明细与实际乘式一致。
+        detail = '%.3f色令 × %s元/色令' % (color_reams, _display_number(rate))
     print_cost = color_reams * rate
     r.lines.append(QuoteLine('印刷费', detail, round(print_cost, 2)))
 
@@ -133,15 +139,15 @@ def calc(p: QuoteParams) -> QuoteResult:
         if ps.unit == '元/平方米':
             amount = sheets * area_m2 * uprice
             detail = ('未填单价（请填）· ' if uprice <= 0 else '') + \
-                     '%.1f m² × %.2f元/m²' % (sheets * area_m2, uprice)
+                     '%s m² × %s元/m²' % (_display_number(sheets * area_m2), _display_number(uprice))
         elif ps.unit == '元/个':
             amount = qty * uprice
             detail = ('未填单价（请填）· ' if uprice <= 0 else '') + \
-                     '%d个 × %.3f元/个' % (qty, uprice)
+                     '%d个 × %s元/个' % (qty, _display_number(uprice))
         elif ps.unit == '元/千张':
             amount = sheets / 1000.0 * uprice
             detail = ('未填单价（请填）· ' if uprice <= 0 else '') + \
-                     '%.2f千张 × %.1f元' % (sheets / 1000.0, uprice)
+                     '%.3f千张 × %s元/千张' % (sheets / 1000.0, _display_number(uprice))
         else:
             amount = 0.0
             detail = ''
@@ -175,8 +181,8 @@ def calc(p: QuoteParams) -> QuoteResult:
         r.note = ('⚠ 以下单价未填写，相关费用按 0 计算：%s。请填入你的实际价格后重新计算。'
                   % '、'.join(dict.fromkeys(missing)))
     else:
-        r.note = ('报价基于每版%d个、%s、损耗%.0f%%；所有单价均按你填写的价格计算。'
-                  % (per, pinfo['sheet'], p.waste_pct))
+        r.note = ('每版 %d 件，%s，损耗 %s%%。单价按填写的价格计算。'
+                  % (per, pinfo['sheet'], _display_number(p.waste_pct)))
     return r
 
 

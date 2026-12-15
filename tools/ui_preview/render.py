@@ -2,7 +2,7 @@
 """离屏渲染各页截图，供 UI 改版前后目检（仅开发用，不进交付包）。
 
 用法：QT_QPA_PLATFORM=offscreen python tools/ui_preview/render.py <输出前缀> [页名,...] [--collapse]
-示例：QT_QPA_PLATFORM=offscreen python tools/ui_preview/render.py D:/工作台/_界面预览/新版 home,plate --collapse
+示例：QT_QPA_PLATFORM=offscreen python tools/ui_preview/render.py work/preview home,plate --collapse
 """
 import os
 import sys
@@ -52,3 +52,4 @@ if '--collapse' in sys.argv:
     print('saved', path)
 
 print('fonts loaded:', loaded, '| family sample:', QFont('Microsoft YaHei').family())
+

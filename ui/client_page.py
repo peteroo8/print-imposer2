@@ -22,13 +22,14 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import (Qt, QPointF, QRectF, QObject, QRunnable,
                              QThreadPool, QTimer, Signal)
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QDoubleValidator
 
 from core.clientdoc import ClientDoc, IMAGE_EXT, FIT_STRETCH, FIT_COVER
 from core.dieline import (box, KIND_LIST, KIND_NAMES, Dieline,
                           LINE_CUT, LINE_CREASE, LINE_GLUE)
 from core import kindfit
 from ui import theme
+from ui.drop_target import ArtworkDropTarget
 from ui.canvas import qpixmap_from_pil
 from ui.preview3d import (BoxPreview, build_model, build_model_from_dieline,
                           build_flat_model)
@@ -344,6 +345,9 @@ class ClientPage(QWidget):
                                  '刀线层（dao / Die cut 专色）有就一起叠上，没有也能看彩稿')
         self.btn_open.clicked.connect(lambda: self.open_file())
         fl.addWidget(self.btn_open)
+        self.artwork_drop = ArtworkDropTarget()
+        self.artwork_drop.paths_dropped.connect(self._on_dropped_paths)
+        fl.addWidget(self.artwork_drop)
         self.lbl_file = QLabel('还没有打开稿件')
         self.lbl_file.setWordWrap(True)
         self.lbl_file.setProperty('Sub', True)
@@ -379,6 +383,7 @@ class ClientPage(QWidget):
         for key, tip in (('L', '长'), ('W', '宽'), ('H', '高')):
             e = QLineEdit()
             e.setToolTip('%s（mm，内径）' % tip)
+            e.setValidator(QDoubleValidator(1.0, 10000.0, 2, self))
             # QLineEdit 默认 sizeHint 241px，三个一排会把整栏撑到 700 多，
             # 窄窗口里左栏就被裁掉了；这里给定宽
             e.setFixedWidth(56)
@@ -577,6 +582,12 @@ class ClientPage(QWidget):
             return False
         self._after_load()
         return True
+
+    def _on_dropped_paths(self, paths):
+        if len(paths) != 1:
+            self.status_hint('一次请拖入一份客户稿')
+            return
+        self.open_file(paths[0])
 
     def _after_load(self):
         self._auto_kind()

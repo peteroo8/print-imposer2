@@ -15,10 +15,9 @@ pypdfium2 是它的 Python 封装）把整页画成位图，再按刀版 bbox �
 import os
 import sys
 
-# pypdfium2 不在标准库里，允许放在几个候选位置（打包后由 PyInstaller 收进去）
+# pypdfium2 不在标准库里：优先使用当前环境，再查环境变量和项目内的 _vendor。
 _EXTRA_HINTS = [
-    os.environ.get('PRINTWB_EXTRA'),
-    r'D:/工作台/pyextra',
+    (os.environ.get('PRINTWB_EXTRA') or '').strip(),
     os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '_vendor'),
 ]
 
@@ -27,6 +26,10 @@ MAX_PX = 6000          # 单边最大像素：再大只是吃内存，屏幕和 
 
 def _pdfium():
     """取 pypdfium2 模块；没装则返回 None（调用方据此降级，不影响刀线功能）。"""
+    preferred = _EXTRA_HINTS[0]
+    if preferred and os.path.isdir(preferred) and preferred not in sys.path:
+        # 显式配置的运行库优先，避免命中系统里不完整的同名包。
+        sys.path.insert(0, preferred)
     try:
         import pypdfium2
         return pypdfium2
@@ -51,8 +54,7 @@ def available():
 
 def why_unavailable():
     return ('缺少 PDF 渲染库 pypdfium2，只能导入刀线、看不到图案。\n'
-            '装一次即可：在软件目录执行  python -m pip install pypdfium2\n'
-            '（也可把装好的 pypdfium2 放进项目下的 _vendor 目录）')
+            '请重新安装完整软件包；若在源码环境运行，请执行  python -m pip install pypdfium2。')
 
 
 class Art(object):
@@ -232,3 +234,4 @@ def art_for_dieline(dieline, dpi=150, page=None, pad_mm=1.0):
         x0, y0, w, h = dieline.bounds
         return render_art(src, (x0, y0, w, h), dpi=dpi, page=pg, pad_mm=pad_mm)
     return render_page(src, page=pg, dpi=dpi)
+

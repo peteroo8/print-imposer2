@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""工作台主题（参照千牛式工作台）：集中定义配色、全局 QSS 与通用构件。
+"""拼版设计工坊主题：集中定义配色、全局 QSS 与通用构件。
 
 布局语言：
-- 左侧白色导航栏（图标 + 文字，可折叠）+ 白色顶栏 + 浅灰画布 + 底部状态栏。
-- 内容区用白色卡片、1px 细边框、圆角；橙色只用于主操作、选中态和强调条。
-- 页头、统计卡都是紧凑的横向条，把竖向空间留给工作区。
+- 墨蓝色工作流导航 + 雾灰画布 + 青绿生产强调色。
+- 白色内容卡片、轻边界和充足留白，突出客户稿与拼版工作区。
+- 控件层级优先展示常用操作，详细参数在需要时展开。
 
 两条硬约束（之前用户明确要求，改动不得回退）：
 - 页面内控件保持紧凑（按钮 ≤18px、输入框小号）。
@@ -20,17 +20,18 @@ from ui.icons import pixmap as _icon_pixmap
 from ui.icons import icon as _icon
 
 # ── 配色 ──────────────────────────────────────
-BG = '#f4f5f7'          # 画布底色
+BG = '#f3f6f8'          # 画布底色
 SURFACE = '#ffffff'     # 卡片 / 导航 / 顶栏
-BORDER = '#e5e6eb'      # 细边框
-BORDER_SOFT = '#f0f1f3'
-TEXT = '#1d2129'        # 主文字
-TEXT_SUB = '#86909c'    # 次要文字
-NAV_TEXT = '#4e5969'    # 导航未选中文字
-NAV_HOVER = '#f5f6f8'   # 导航悬停底
-ACCENT = '#ff6a00'      # 主色（千牛橙）
-ACCENT_DARK = '#f25c00'
-ACCENT_SOFT = '#fff3e8'
+NAV_BG = '#142638'
+BORDER = '#e1e8ed'      # 细边框
+BORDER_SOFT = '#eef2f5'
+TEXT = '#1c2f3e'        # 主文字
+TEXT_SUB = '#738391'    # 次要文字
+NAV_TEXT = '#a9bac7'    # 导航未选中文字
+NAV_HOVER = '#20384d'   # 导航悬停底
+ACCENT = '#078b83'      # 青绿色：生产与确认操作
+ACCENT_DARK = '#06766f'
+ACCENT_SOFT = '#e3f4f1'
 GREEN = '#00b42a'
 GREEN_SOFT = '#e8ffea'
 AMBER = '#ff9a2e'
@@ -101,10 +102,20 @@ QMainWindow, QDialog {{ background: {BG}; }}
 /* 文字类控件不铺底色：否则白卡片里的每个标签都是一块灰 */
 QLabel, QCheckBox, QRadioButton {{ background: transparent; }}
 
-/* ── 左侧导航 ── */
-#SideBar {{ background: {SURFACE}; border-right: 1px solid {BORDER}; }}
-#BrandName {{ color: {TEXT}; font-size: 14px; font-weight: 700; }}
-#BrandSub {{ color: {TEXT_SUB}; font-size: 9px; }}
+/* ── 主导航 ── */
+#SideBar {{ background: {NAV_BG}; border-right: none; }}
+#StageBar {{ background: {SURFACE}; border-bottom: 1px solid {BORDER}; }}
+#StageBar QPushButton[Nav="true"] {{
+    background: transparent; border: none; border-radius: 7px;
+    padding: 0 15px; text-align: center; color: {TEXT_SUB};
+    min-height: 34px; font-size: 13px; font-weight: 500;
+}}
+#StageBar QPushButton[Nav="true"]:hover {{ background: #f3f7f9; color: {TEXT}; }}
+#StageBar QPushButton[Nav="true"]:checked {{
+    background: {ACCENT_SOFT}; color: {ACCENT_DARK}; font-weight: 700;
+}}
+#BrandName {{ color: {TEXT}; font-size: 16px; font-weight: 700; }}
+#BrandSub {{ color: {TEXT_SUB}; font-size: 9px; letter-spacing: 1px; }}
 #NavSection {{ color: {TEXT_SUB}; font-size: 11px; padding-left: 6px; }}
 #NavUserName {{ color: {TEXT}; font-size: 12px; font-weight: 600; }}
 #NavUserSub {{ color: {TEXT_SUB}; font-size: 10px; }}
@@ -113,11 +124,11 @@ QPushButton[Nav="true"] {{
     padding: 0px 10px; text-align: left; color: {NAV_TEXT}; font-size: 13px;
     min-height: 30px; font-weight: 400;
 }}
-QPushButton[Nav="true"]:hover {{ color: {TEXT}; }}
-QPushButton[Nav="true"]:checked {{ color: {ACCENT}; font-weight: 600; }}
+QPushButton[Nav="true"]:hover {{ color: white; }}
+QPushButton[Nav="true"]:checked {{ color: #8ce1ce; font-weight: 600; }}
 
 /* ── 顶栏 ── */
-#TopBar {{ background: {SURFACE}; border-bottom: 1px solid {BORDER}; }}
+#TopBar {{ background: {SURFACE}; border-bottom: none; }}
 #TopBar QLabel {{ background: transparent; }}
 QPushButton[Link="true"] {{ background: transparent; border: none; padding: 0px 4px; color: {TEXT_SUB}; font-size: 13px; }}
 QPushButton[Link="true"]:hover {{ color: {ACCENT}; }}
@@ -158,11 +169,11 @@ QFrame[Card="true"] {{
 }}
 QFrame[Card="true"] QLabel {{ background: transparent; }}
 QFrame[KpiCell="true"] {{ background: transparent; border: none; border-radius: 8px; }}
-QFrame[KpiCell="true"]:hover {{ background: #fffaf6; }}
+QFrame[KpiCell="true"]:hover {{ background: #f0faf7; }}
 QFrame[EntryCard="true"] {{
     background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 10px;
 }}
-QFrame[EntryCard="true"]:hover {{ border: 1px solid {ACCENT}; background: #fffaf6; }}
+QFrame[EntryCard="true"]:hover {{ border: 1px solid {ACCENT}; background: #f0faf7; }}
 QFrame[EntryCard="true"] QLabel {{ background: transparent; }}
 QFrame[QuickRow="true"] {{ background: transparent; border: none; border-radius: 6px; }}
 QFrame[QuickRow="true"]:hover {{ background: {ACCENT_SOFT}; }}
@@ -173,7 +184,27 @@ QPushButton[Pill="true"] {{
 }}
 QPushButton[Pill="true"]:hover {{ background: {ACCENT_SOFT}; border-color: {ACCENT}; color: {ACCENT}; }}
 QFrame#VLine {{ background: #eceef1; border: none; }}
+#ProjectHero {{ background: #173b52; border: none; border-radius: 16px; }}
+#ProjectHero QLabel {{ background: transparent; }}
+#HeroEyebrow {{ color: #8ce1ce; font-size: 10px; font-weight: 700; letter-spacing: 1px; }}
+#HeroTitle {{ color: white; font-size: 25px; font-weight: 700; }}
+#HeroSubtitle {{ color: #d3e3ed; font-size: 13px; }}
+#WorkflowSection {{ color: {TEXT}; font-size: 17px; font-weight: 700; }}
+QFrame#WorkflowCard {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 13px; }}
+QFrame#WorkflowCard QLabel {{ background: transparent; }}
+#WorkflowTitle {{ color: {TEXT}; font-size: 16px; font-weight: 700; }}
+#WorkflowSubtitle {{ color: {TEXT_SUB}; font-size: 12px; }}
+#WorkflowFooter {{ color: {TEXT_SUB}; font-size: 12px; }}
+#InputCaption {{ color: {TEXT_SUB}; font-size: 11px; }}
 QLabel#StepNum {{ background: {ACCENT_SOFT}; color: {ACCENT}; border-radius: 11px; font-size: 12px; font-weight: 700; }}
+QFrame#ArtworkDropHint {{ background: #effaf7; border: 2px dashed #48b99f; border-radius: 10px; }}
+QFrame#ArtworkDropHint[DropActive="true"] {{ background: #dcf6ee; border-color: #087f69; }}
+QFrame#ArtworkDropHint QLabel {{ background: transparent; }}
+#ArtworkDropTitle {{ color: #0c725f; font-size: 14px; font-weight: 700; }}
+#ArtworkDropFormat {{ color: {TEXT_SUB}; font-size: 10px; }}
+QFrame#FileDropOverlay {{ background: rgba(20, 47, 63, 205); border: 3px dashed #35c4a1; border-radius: 18px; }}
+#FileDropTitle {{ color: white; font-size: 25px; font-weight: 700; background: transparent; }}
+#FileDropSubtitle {{ color: #ccebe4; font-size: 14px; background: transparent; }}
 #Greeting {{ color: {TEXT}; font-size: 18px; font-weight: 700; }}
 #GreetingSub {{ color: {TEXT_SUB}; font-size: 12px; }}
 #CardTitle {{ color: {TEXT}; font-size: 14px; font-weight: 700; }}
@@ -298,7 +329,7 @@ QFrame[Suggest="true"] {{ background: transparent; border: 1px solid transparent
 QFrame[Suggest="true"]:hover {{ background: #f7f8fa; border-color: {BORDER_SOFT}; }}
 QFrame[Suggest="true"] QLabel {{ background: transparent; }}
 QLabel#SuggestText {{ color: {NAV_TEXT}; font-size: 13px; }}
-/* 对话气泡：右侧浅橙是用户，左侧灰白是 AI，浅红是错误 */
+/* 对话气泡：右侧为用户，左侧灰白为 AI，浅红为错误 */
 QFrame#AiAvatar {{ background: {ACCENT_SOFT}; border: none; border-radius: 14px; }}
 QFrame#AiAvatar QLabel {{ background: transparent; }}
 QFrame#AiBubble {{ background: #f7f8fa; border: none; border-radius: 12px; }}
@@ -313,6 +344,72 @@ QLabel#AiResultTitle {{ color: {ACCENT_DARK}; font-size: 12px; font-weight: 600;
 QLabel#AiResultDesc {{ color: {TEXT}; font-size: 13px; }}
 QLabel#AiResultTip {{ color: {NAV_TEXT}; font-size: 12px; }}
 QFrame#AiResult QPushButton[Link="true"] {{ color: {ACCENT}; font-weight: 600; padding: 0px; }}
+
+/* ── 视觉更新：工作流导航与生产工作区 ── */
+#StageBar {{ background: {NAV_BG}; border: none; }}
+#StageBar QLabel {{ background: transparent; }}
+#StageBar QPushButton[Nav="true"] {{
+    background: transparent; border: 1px solid transparent; border-radius: 9px;
+    color: {NAV_TEXT}; padding: 0 13px; min-height: 42px; max-height: 42px;
+    text-align: left; font-size: 13px; font-weight: 500;
+}}
+#StageBar QPushButton[Nav="true"]:hover {{ background: {NAV_HOVER}; color: #ffffff; }}
+#StageBar QPushButton[Nav="true"]:checked {{ background: #244356; border-color: #31586a; color: #8ee0d1; font-weight: 700; }}
+#BrandName {{ color: #f6fbff; font-size: 14px; font-weight: 700; }}
+#BrandSub {{ color: #92a9b9; font-size: 8px; letter-spacing: 1.1px; }}
+#NavSection {{ color: #7e95a7; font-size: 10px; font-weight: 700; letter-spacing: 1px; padding: 3px 8px; }}
+#SidebarFooter {{ background: #1d3447; border: 1px solid #2a4559; border-radius: 10px; }}
+#SidebarFooterTitle {{ color: #eff8fb; font-size: 12px; font-weight: 700; }}
+#SidebarFooterNote {{ color: #a9bac7; font-size: 11px; }}
+#SidebarVersion {{ color: #7890a1; font-size: 9px; padding-top: 4px; }}
+#Workspace {{ background: {BG}; }}
+#TopBar {{ background: {SURFACE}; border-bottom: 1px solid {BORDER}; }}
+#CrumbCur {{ color: {TEXT}; font-size: 16px; font-weight: 700; }}
+#TopDate {{ color: {TEXT_SUB}; font-size: 11px; padding-left: 5px; }}
+#WorkspaceChip {{ background: {ACCENT_SOFT}; color: {ACCENT_DARK}; border-radius: 10px; padding: 4px 10px; font-size: 10px; font-weight: 600; }}
+#StatusBar {{ background: {SURFACE}; border-top: 1px solid {BORDER}; }}
+#PageHeader {{ background: transparent; border: none; border-radius: 0; }}
+#PageHeaderBar {{ background: {ACCENT}; border: none; border-radius: 2px; }}
+#PageTitle {{ color: {TEXT}; font-size: 16px; font-weight: 700; }}
+#PageSubtitle {{ color: {TEXT_SUB}; font-size: 11px; }}
+#ProjectHero {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #15384a, stop:0.58 #17566a, stop:1 #087e7a);
+    border: none; border-radius: 18px;
+}}
+#ProjectHero QLabel {{ background: transparent; }}
+#HeroEyebrow {{ color: #a4e5d7; font-size: 10px; font-weight: 700; letter-spacing: 1.2px; }}
+#HeroTitle {{ color: #ffffff; font-size: 27px; font-weight: 700; }}
+#HeroSubtitle {{ color: #d0e5e8; font-size: 12px; }}
+#WorkflowSection {{ color: {TEXT}; font-size: 17px; font-weight: 700; }}
+QFrame#WorkflowCard {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 14px; }}
+QFrame#WorkflowCard:hover {{ border-color: #b8dcd6; background: #fcfefe; }}
+#WorkflowTitle {{ color: {TEXT}; font-size: 15px; font-weight: 700; }}
+#WorkflowSubtitle {{ color: {TEXT_SUB}; font-size: 11px; }}
+QFrame[Card="true"] {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 12px; }}
+QFrame[StatCard="true"] {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 11px; }}
+QLabel#StatLabel {{ color: {TEXT_SUB}; font-size: 10px; }}
+QLabel#StatValue {{ color: {TEXT}; font-size: 20px; font-weight: 700; }}
+QLabel#StatNote {{ color: {TEXT_SUB}; font-size: 10px; }}
+QGroupBox {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 11px; margin-top: 11px; padding: 11px 12px 10px; font-weight: 700; }}
+QGroupBox::title {{ subcontrol-origin: margin; subcontrol-position: top center; padding: 0 7px; color: {TEXT}; background: {BG}; }}
+QPushButton {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 8px; padding: 3px 11px; color: {TEXT}; min-height: 18px; text-align: center; font-size: 12px; }}
+QPushButton:hover {{ background: #f7fbfb; border-color: #bfd9d7; }}
+QPushButton:pressed {{ background: #e8f2f1; }}
+QPushButton[Primary="true"] {{ background: {ACCENT}; border-color: {ACCENT}; color: #ffffff; padding: 5px 14px; min-height: 24px; font-weight: 600; }}
+QPushButton[Primary="true"]:hover {{ background: {ACCENT_DARK}; border-color: {ACCENT_DARK}; }}
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
+    background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 8px;
+    padding: 3px 9px; min-height: 21px; color: {TEXT};
+    selection-background-color: {ACCENT_SOFT}; qproperty-alignment: AlignCenter;
+}}
+QLineEdit:focus, QTextEdit:focus, QComboBox:focus {{ border: 1px solid {ACCENT}; background: #ffffff; }}
+QTableWidget, QTableView {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 11px; gridline-color: {BORDER_SOFT}; color: {TEXT}; alternate-background-color: #f8fafb; }}
+QHeaderView::section {{ background: #f6f9fa; color: {TEXT_SUB}; border: none; border-bottom: 1px solid {BORDER}; padding: 9px 10px; font-weight: 700; }}
+QTableWidget::item {{ padding: 7px; border-bottom: 1px solid {BORDER_SOFT}; }}
+QTabWidget::pane {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 10px; top: -1px; }}
+QTabBar::tab {{ background: transparent; color: {TEXT_SUB}; border: none; border-bottom: 2px solid transparent; padding: 8px 14px; margin-right: 3px; }}
+QTabBar::tab:hover {{ color: {TEXT}; background: #f4f8f8; }}
+QTabBar::tab:selected {{ color: {ACCENT_DARK}; border-bottom: 2px solid {ACCENT}; font-weight: 700; }}
 
 /* ── 哨兵：必须是最后一条规则 ──
    Qt 的样式表解析器遇到某些写法（例如 qproperty-alignment 值里带竖线）会从那一行起
@@ -355,7 +452,7 @@ def section_title(text):
 
 
 def page_header(title, subtitle, refresh_slot=None, right=None):
-    """一行式页头：橙色强调条 + 标题 + 副标题，右侧可选「刷新」或自定义控件 right。
+    """一行式页头：强调条 + 标题 + 副标题，右侧可选「刷新」或自定义控件 right。
 
     页名同时显示在顶栏，所以这里不再用大标题，尽量少占竖向空间。
     right 是一个已建好的控件（通常是一行的 QWidget），放在最右侧，不再另加刷新按钮。

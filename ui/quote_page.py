@@ -1,18 +1,166 @@
 # -*- coding: utf-8 -*-
-"""报价页：专业印刷报价（材料库 + 色令 + 后道 + 损耗利润税）。"""
+"""整页印刷报价：并排录入订单和印刷费用，右侧核对报价。"""
+import math
+
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QPushButton,
-    QLineEdit, QComboBox, QGroupBox, QTableWidget, QTableWidgetItem,
-    QHeaderView, QMessageBox, QCheckBox, QScrollArea, QFrame, QFileDialog,
-    QSizePolicy,
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
+    QLineEdit, QComboBox, QTableWidget, QTableWidgetItem, QHeaderView,
+    QMessageBox, QCheckBox, QFileDialog, QFrame, QSizePolicy, QStackedWidget,
 )
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QColor, QDesktopServices, QDoubleValidator, QIntValidator, QPainter
 
 from core.materials import PAPER_SPECS, PROCESS_SPECS, SHEET_SIZES
 from core.pricing import QuoteParams, calc
 from core.quotetext import rmb_upper, suggest_filename
-from ui import theme
+from ui import icons, theme
+
+
+QUOTE_STYLE = """
+#QuotePage QLabel#FieldName, #QuotePage QCheckBox { color: #314c5f; font-size: 13px; }
+#QuotePage QLabel#Unit { color: #637787; font-size: 12px; }
+#QuotePage QLabel#SectionTitle { font-size: 15px; color: #193345; font-weight: 700; }
+#QuotePage QLineEdit, #QuotePage QComboBox {
+    background: #f9fbfc; border: 1px solid #dce5eb; border-radius: 6px;
+    padding: 2px 6px; min-height: 20px; max-height: 30px;
+}
+#QuotePage QLineEdit:focus, #QuotePage QComboBox:focus {
+    background: white; border-color: #078b83;
+}
+#QuotePage QLineEdit:disabled { background: #f1f4f6; border-color: #eef2f5; color: #899ba8; }
+#QuotePage QComboBox::down-arrow { image: none; }
+#QuotePage QCheckBox::indicator:unchecked {
+    background: white; border: 1px solid #9eb4bd; border-radius: 3px;
+}
+#QuotePage QCheckBox::indicator:unchecked:hover { border-color: #078b83; background: #e3f4f1; }
+#QuotePage QCheckBox:checked { color: #06766f; font-weight: 600; }
+#QuotePage QPushButton#PullQuote {
+    background: #e3f4f1; color: #06766f; border: none;
+    padding: 3px 9px; border-radius: 6px; font-weight: 600;
+}
+#QuotePage QPushButton#PullQuote:hover { background: #cfede7; }
+#QuotePage QFrame#QuoteTotals {
+    background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #15374a,stop:1 #12615f);
+    border: none; border-radius: 12px;
+}
+#QuoteTotals QLabel { background: transparent; color: #d1e9e9; font-size: 12px; }
+#QuoteTotals QLabel#TotalValue { color: white; font-size: 25px; font-weight: 700; }
+#QuoteTotals QLabel#UnitValue { color: #a0f0dc; font-size: 21px; font-weight: 700; }
+#QuoteTotals QLabel#UpperAmount { color: #d1e9e9; }
+#QuotePage QLabel#Usage { color: #38576c; font-size: 12px; }
+#QuotePage QLabel#EmptyQuote { color: #637787; background: #f7fafb; border-radius: 8px; }
+#QuotePage QStackedWidget { background: white; }
+#QuotePage QTableWidget { border: none; background: white; font-size: 12px; }
+#QuotePage QHeaderView::section {
+    background: #f1f5f7; padding: 4px 5px; border: none; color: #516a7b; font-size: 12px;
+}
+#QuotePage QTableWidget::item { padding: 0px 5px; border-bottom: 1px solid #edf2f5; }
+#QuotePage QLabel#QuoteNote { color: #506778; font-size: 12px; }
+"""
+
+
+class _Choice(QComboBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        with QPainter(self) as painter:
+            painter.drawPixmap(self.width() - 20, (self.height() - 14) // 2,
+                               icons.pixmap('chevron_down', '#506778', 14))
+
+
+def _label(text, role):
+    widget = QLabel(text)
+    widget.setObjectName(role)
+    return widget
+
+
+def _section(title, glyph, accessory=None):
+    frame = theme.card()
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(14, 10, 14, 10)
+    layout.setSpacing(6)
+    header = QHBoxLayout()
+    header.setSpacing(7)
+    mark = QLabel()
+    mark.setPixmap(icons.pixmap(glyph, theme.ACCENT, 17))
+    header.addWidget(mark)
+    heading = _label(title, 'SectionTitle')
+    heading.setFixedHeight(24)
+    header.addWidget(heading)
+    header.addStretch()
+    if accessory is not None:
+        header.addWidget(accessory)
+    layout.addLayout(header)
+    layout.setAlignment(header, Qt.AlignTop)
+    return frame, layout
+
+
+def _field_grid(rows):
+    grid = QGridLayout()
+    grid.setHorizontalSpacing(8)
+    grid.setVerticalSpacing(3)
+    grid.setColumnStretch(1, 1)
+    for row, (title, editor, unit) in enumerate(rows):
+        label = _label(title, 'FieldName')
+        label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+        label.setBuddy(editor)
+        grid.addWidget(label, row, 0)
+        grid.addWidget(editor, row, 1, 1, 1 if unit else 2)
+        if unit:
+            grid.addWidget(_label(unit, 'Unit'), row, 2, Qt.AlignRight)
+        editor.setAccessibleName((title + ' ' + unit).strip())
+        grid.setRowStretch(row, 1)
+    return grid
+
+
+class _Breakdown(QTableWidget):
+    """用纸、合计和单价已独立显示，表格只排费用、小计、利润与税金。"""
+    def __init__(self):
+        super().__init__(0, 3)
+        self.setHorizontalHeaderLabels(['费用项目', '计价说明', '金额（元）'])
+        self.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.horizontalHeaderItem(2).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.verticalHeader().hide()
+        self.verticalHeader().setMinimumSectionSize(16)
+        self.setShowGrid(False)
+        self.setWordWrap(False)
+        self.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setSelectionBehavior(QTableWidget.SelectRows)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_rows()
+
+    def fit_rows(self):
+        # 行数随工艺数量变化。窗口缩小时同时调整行距，确保最后一行可见。
+        if self.rowCount():
+            height = min(39, self.viewport().height() // self.rowCount())
+            self.verticalHeader().setDefaultSectionSize(max(16, height))
+
+    def display(self, result):
+        rows = [line for line in result.lines if line.kind not in ('info', 'total', 'unit')]
+        self.setRowCount(len(rows))
+        for row, line in enumerate(rows):
+            for col, text in enumerate((line.label, line.detail, '%.2f' % line.amount)):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                if col == 2:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if line.kind == 'subtotal':
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                    item.setBackground(QColor(theme.ACCENT_SOFT))
+                    item.setForeground(QColor(theme.ACCENT_DARK))
+                elif col == 1:
+                    item.setForeground(QColor('#a35a0a' if '未填' in text else '#596f80'))
+                self.setItem(row, col, item)
+        self.fit_rows()
 
 
 class QuotePage(QWidget):
@@ -24,164 +172,239 @@ class QuotePage(QWidget):
         self._build()
 
     def _build(self):
+        self.setObjectName('QuotePage')
+        self.setStyleSheet(QUOTE_STYLE)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(16, 12, 16, 12)
+        outer.setContentsMargins(14, 12, 14, 12)
         outer.setSpacing(10)
-        outer.addWidget(theme.page_header(
-            '报价', '印刷报价 · 单价全部自填 · 系统只算数量', self.calc))
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        outer.addLayout(body, 1)
+        inputs = QGridLayout()
+        inputs.setSpacing(10)
+        inputs.setColumnStretch(0, 1)
+        inputs.setColumnStretch(1, 1)
+        inputs.setRowStretch(0, 65)
+        inputs.setRowStretch(1, 35)
+        body.addLayout(inputs, 56)
 
-        stats = QHBoxLayout()
-        stats.setSpacing(12)
-        self.stat_total, self.stat_total_val, self.stat_total_note = theme.stat_card(
-            '合计报价', '¥0.00', '含利润与税', 'accent', 'quote')
-        self.stat_unit, self.stat_unit_val, self.stat_unit_note = theme.stat_card(
-            '单个价格', '¥0.0000', '元/个', 'green', 'check')
-        self.stat_sheet, self.stat_sheet_val, self.stat_sheet_note = theme.stat_card(
-            '用纸量', '—', '张 / 令', 'blue', 'layers')
-        self.stat_color, self.stat_color_val, self.stat_color_note = theme.stat_card(
-            '色令', '—', '色令', 'violet', 'circles')
-        for c in (self.stat_total, self.stat_unit, self.stat_sheet, self.stat_color):
-            stats.addWidget(c, 1)
-        outer.addLayout(stats)
-
-        body = QWidget()
-        root = QHBoxLayout(body)
-        root.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(body, 1)
-
-        left = QVBoxLayout()
-        # 参数区放进滚动容器：窗口高度不足时滚动，而不是把输入框压扁（placeholder 只剩一条线）
-        inner = QWidget()
-        inner_lay = QVBoxLayout(inner)
-        inner_lay.setContentsMargins(0, 0, 0, 0)
-        inner_lay.setSpacing(10)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-
-        grp = QGroupBox('报价参数')
-        form = QFormLayout()
-
-        self.ed_customer = QLineEdit('')
-        self.ed_customer.setPlaceholderText('可留空，仅用于报价单抬头')
-        form.addRow('客户名称', self.ed_customer)
-
-        self.paper = QComboBox()
+        self.btn_pull = QPushButton('从拼版带入')
+        self.btn_pull.setObjectName('PullQuote')
+        self.btn_pull.clicked.connect(self.pull_from_impose)
+        order, form = _section('订单与用纸', 'layers', self.btn_pull)
+        self.ed_customer = QLineEdit()
+        self.ed_customer.setPlaceholderText('选填，用于报价单')
+        self.paper = _Choice()
         for p in PAPER_SPECS.values():
-            # 只显示纸种/克重，不显示内置吨价——价格一律由用户填
-            self.paper.addItem('%s（%g g/m²）' % (p.name, p.gsm), p.key)
-        form.addRow('纸张', self.paper)
-
-        self.sheet = QComboBox()
+            self.paper.addItem(p.name, p.key)
+        self.sheet = _Choice()
         for s in SHEET_SIZES.values():
             self.sheet.addItem(s.name, s.key)
-        self.sheet.setCurrentIndex(0)
-        form.addRow('纸尺', self.sheet)
-
-        self.ed_ton = QLineEdit('')
-        self.ed_ton.setPlaceholderText('请填实际吨价，如 6500')
-        form.addRow('纸张吨价 (元/吨)', self.ed_ton)
+            self.sheet.setItemData(self.sheet.count() - 1, '%g × %g mm' % (s.w, s.h), Qt.ToolTipRole)
         self.ed_qty = QLineEdit('1000')
-        form.addRow('数量 (个)', self.ed_qty)
+        self.ed_qty.setValidator(QIntValidator(1, 2147483647, self))
         self.ed_pp = QLineEdit('1')
-        form.addRow('每版件数', self.ed_pp)
+        self.ed_pp.setValidator(QIntValidator(1, 50000, self))
+        self.ed_waste = QLineEdit('5')
+        self.ed_ton = QLineEdit()
+        self.ed_ton.setPlaceholderText('实际吨价')
+        form.addLayout(_field_grid([
+            ('客户名称', self.ed_customer, ''),
+            ('成品数量', self.ed_qty, '个'),
+            ('每版件数', self.ed_pp, '个'),
+            ('损耗率', self.ed_waste, '%'),
+            ('纸张规格', self.paper, ''),
+            ('纸尺', self.sheet, ''),
+            ('纸张吨价', self.ed_ton, '元/吨'),
+        ]), 1)
+        inputs.addWidget(order, 0, 0)
 
-        self.sides = QComboBox()
+        printing, form = _section('印刷与费用', 'circles')
+        self.sides = _Choice()
         self.sides.addItem('单面', 1)
         self.sides.addItem('双面', 2)
-        form.addRow('印面', self.sides)
+        self.colors = _Choice()
+        for text, count in [('单色', 1), ('双色', 2), ('四色 CMYK', 4), ('四色+专色', 5)]:
+            self.colors.addItem(text, count)
+        self.ed_color_rate = QLineEdit()
+        self.ed_color_rate.setPlaceholderText('填单价')
+        self.ed_setup = QLineEdit()
+        self.ed_die = QLineEdit()
+        self.ed_profit = QLineEdit()
+        self.ed_tax = QLineEdit()
+        for edit in (self.ed_setup, self.ed_die, self.ed_profit, self.ed_tax):
+            edit.setPlaceholderText('选填')
+        form.addLayout(_field_grid([
+            ('印刷面', self.sides, ''),
+            ('每面色数', self.colors, ''),
+            ('色令价', self.ed_color_rate, '元/色令'),
+            ('开机/制版费', self.ed_setup, '元'),
+            ('刀模费', self.ed_die, '元'),
+            ('利润率', self.ed_profit, '%'),
+            ('税率', self.ed_tax, '%'),
+        ]), 1)
+        inputs.addWidget(printing, 0, 1)
 
-        self.colors = QComboBox()
-        self.colors.addItem('单色', 1)
-        self.colors.addItem('双色', 2)
-        self.colors.addItem('四色 CMYK', 4)
-        self.colors.addItem('四色+专色', 5)
-        form.addRow('每面色数', self.colors)
-
-        self.ed_waste = QLineEdit('5')
-        form.addRow('损耗 (%)', self.ed_waste)
-        self.ed_color_rate = QLineEdit('')
-        self.ed_color_rate.setPlaceholderText('请填，如 30')
-        form.addRow('色令价 (元/色令)', self.ed_color_rate)
-        self.ed_setup = QLineEdit('')
-        self.ed_setup.setPlaceholderText('请填')
-        form.addRow('开机/制版费 (元)', self.ed_setup)
-        self.ed_die = QLineEdit('')
-        self.ed_die.setPlaceholderText('请填')
-        form.addRow('刀模费 (元)', self.ed_die)
-        self.ed_profit = QLineEdit('')
-        self.ed_profit.setPlaceholderText('如 20')
-        form.addRow('利润率 (%)', self.ed_profit)
-        self.ed_tax = QLineEdit('')
-        self.ed_tax.setPlaceholderText('如 13，不填=0')
-        form.addRow('税率 (%)', self.ed_tax)
-
-        grp.setLayout(form)
-        inner_lay.addWidget(grp)
-
-        proc = QGroupBox('后道工艺（勾选并填写单价）')
-        pv = QVBoxLayout()
+        finishing, section = _section('后道工艺', 'plate', _label('勾选后填写单价', 'Unit'))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(9)
+        grid.setVerticalSpacing(3)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(5, 1)
+        grid.setColumnMinimumWidth(3, 10)
         self.proc_checks = {}
         self.proc_prices = {}
-        for ps in PROCESS_SPECS.values():
-            row = QHBoxLayout()
+        for i, ps in enumerate(PROCESS_SPECS.values()):
+            row, col = i // 2, (i % 2) * 4
             cb = QCheckBox(ps.name)
-            cb.setMinimumWidth(76)
-            ed = QLineEdit('')
-            ed.setPlaceholderText('单价 元/%s' % ps.unit.replace('元/', ''))
+            cb.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+            ed = QLineEdit()
+            ed.setAccessibleName('%s单价 %s' % (ps.name, ps.unit))
             ed.setEnabled(False)
             cb.toggled.connect(ed.setEnabled)
             self.proc_checks[ps.key] = cb
             self.proc_prices[ps.key] = ed
-            row.addWidget(cb)
-            row.addWidget(ed)
-            pv.addLayout(row)
-        proc.setLayout(pv)
-        inner_lay.addWidget(proc)
+            grid.addWidget(cb, row, col)
+            grid.addWidget(ed, row, col + 1)
+            grid.addWidget(_label(ps.unit.replace('平方米', 'm²'), 'Unit'), row, col + 2, Qt.AlignRight)
+            grid.setRowStretch(row, 1)
+        section.addLayout(grid, 1)
+        inputs.addWidget(finishing, 1, 0, 1, 2)
 
-        scroll.setWidget(inner)
-        left.addWidget(scroll, 1)
+        for edit in (self.ed_ton, self.ed_waste, self.ed_color_rate,
+                     self.ed_setup, self.ed_die, self.ed_profit, self.ed_tax,
+                     *self.proc_prices.values()):
+            edit.setValidator(QDoubleValidator(0.0, 1_000_000_000.0, 4, self))
+        for combo in (self.paper, self.sheet, self.colors, self.sides):
+            combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            combo.setToolTip(combo.currentData(Qt.ToolTipRole) or combo.currentText())
+            combo.currentIndexChanged.connect(
+                lambda _, box=combo: box.setToolTip(box.currentData(Qt.ToolTipRole) or box.currentText()))
+            combo.currentIndexChanged.connect(self._mark_changed)
+        for edit in self.findChildren(QLineEdit):
+            if edit is not self.ed_customer:
+                edit.textChanged.connect(self._mark_changed)
+        for check in self.proc_checks.values():
+            check.toggled.connect(self._mark_changed)
 
-        btn_row = QHBoxLayout()
+        body.addLayout(self._results(), 44)
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        self.note = _label('单价按实际价格填写，未填的费用按 0 计算。', 'QuoteNote')
+        self.note.setWordWrap(True)
+        self.note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        actions.addWidget(self.note, 1)
         self.btn_calc = QPushButton('计算报价')
         self.btn_calc.setProperty('Primary', True)
         self.btn_calc.clicked.connect(self.calc)
-        btn_row.addWidget(self.btn_calc)
-        self.btn_pull = QPushButton('从拼版带入')
-        self.btn_pull.clicked.connect(self.pull_from_impose)
-        btn_row.addWidget(self.btn_pull)
-        left.addLayout(btn_row)
-        # 导出按钮单独一行：980px 窗口下左栏仅约 260px，三个按钮横排会被截字
         self.btn_export = QPushButton('导出报价单 PDF')
-        self.btn_export.setToolTip('生成 A4 报价单：明细、大写金额、报价说明与签章区，可直接打印或发客户')
+        self.btn_export.setToolTip('按当前参数重新计算并导出 A4 报价单')
         self.btn_export.clicked.connect(self.export_pdf)
-        left.addWidget(self.btn_export)
-        # 按钮默认按 sizeHint 靠左堆叠，和上面的输入框对不齐；让它们均分左栏宽度
-        for _b in (self.btn_calc, self.btn_pull, self.btn_export):
-            _b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        left.addStretch(1)
-        root.addLayout(left, 1)
+        for button in (self.btn_calc, self.btn_export):
+            button.setFixedHeight(36)
+            button.setMinimumWidth(128)
+            actions.addWidget(button)
+        outer.addLayout(actions)
+        self.setMinimumHeight(500)
 
+    def _results(self):
         right = QVBoxLayout()
-        right.addWidget(QLabel('报价明细'))
-        self.table = QTableWidget()
-        self.table.setColumnCount(3)
-        self.table.setHorizontalHeaderLabels(['项目', '说明', '金额 / 数值'])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        right.addWidget(self.table)
-        self.summary = QLabel('填好参数后点「计算报价」，或先到「制版」「拼版」页生成数据再带入。')
+        right.setSpacing(10)
+        totals = QFrame()
+        totals.setObjectName('QuoteTotals')
+        prices = QGridLayout(totals)
+        prices.setContentsMargins(16, 10, 16, 10)
+        prices.setHorizontalSpacing(8)
+        prices.setVerticalSpacing(3)
+        prices.setColumnStretch(0, 55)
+        prices.setColumnStretch(1, 45)
+        self.stat_total_val = _label('—', 'TotalValue')
+        self.stat_unit_val = _label('—', 'UnitValue')
+        for col, (title, value) in enumerate((
+                ('合计报价（元）', self.stat_total_val),
+                ('单个价格（元/个）', self.stat_unit_val))):
+            prices.addWidget(_label(title, 'PriceTitle'), 0, col)
+            prices.addWidget(value, 1, col)
+        self.summary = _label('合计大写  —', 'UpperAmount')
         self.summary.setWordWrap(True)
-        right.addWidget(self.summary)
-        root.addLayout(right, 2)
+        self.summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        prices.addWidget(self.summary, 2, 0, 1, 2)
+        right.addWidget(totals)
+
+        ledger, layout = _section('费用明细', 'lines')
+        self.usage = _label('用纸  —      色令  —', 'Usage')
+        self.usage.setWordWrap(True)
+        layout.addWidget(self.usage)
+        self.pages = QStackedWidget()
+        self.pages.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.empty = _label('填写左侧参数后，点击「计算报价」', 'EmptyQuote')
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.table = _Breakdown()
+        self.pages.addWidget(self.empty)
+        self.pages.addWidget(self.table)
+        layout.addWidget(self.pages, 1)
+        right.addWidget(ledger, 1)
+        return right
+
+    def _mark_changed(self):
+        if self.result is None:
+            return
+        self.result = None
+        self.stat_total_val.setText('—')
+        self.stat_unit_val.setText('—')
+        self.summary.setText('合计大写  —')
+        self.usage.setText('用纸  —      色令  —')
+        self.usage.setToolTip('')
+        self.empty.setText('参数已更改，请重新计算报价')
+        self.pages.setCurrentWidget(self.empty)
+        self._set_note('按当前参数重新计算后，可查看最新金额。')
+
+    def _set_note(self, note, warning=False):
+        self.note.setText(note)
+        self.note.setToolTip(note)
+        self.note.setStyleSheet('color: %s;' % ('#985310' if warning else '#506778'))
 
     def _n(self, e, d=0.0):
         try:
             return float(e.text())
         except ValueError:
             return d
+
+    def _validate_inputs(self):
+        """阻止空数量、非法数字或超范围值被静默替换成默认值后继续报价。"""
+        errors = []
+        for label, edit in (('数量', self.ed_qty), ('每版件数', self.ed_pp)):
+            value = edit.text().strip()
+            try:
+                n = int(value)
+            except (TypeError, ValueError):
+                errors.append('%s必须填写正整数。' % label)
+                continue
+            if n <= 0 or n > (2147483647 if label == '数量' else 50000):
+                errors.append('%s超出允许范围。' % label)
+
+        numeric = [
+            ('纸张吨价', self.ed_ton), ('损耗率', self.ed_waste),
+            ('色令价', self.ed_color_rate), ('开机/制版费', self.ed_setup),
+            ('刀模费', self.ed_die), ('利润率', self.ed_profit), ('税率', self.ed_tax),
+        ] + [('后道单价（%s）' % PROCESS_SPECS[key].name, self.proc_prices[key])
+             for key in self.proc_prices if self.proc_checks[key].isChecked()]
+        for label, edit in numeric:
+            value = edit.text().strip()
+            if not value:
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                errors.append('%s不是有效数字。' % label)
+                continue
+            if not math.isfinite(number) or number < 0 or number > 1_000_000_000:
+                errors.append('%s必须在 0 到 1,000,000,000 之间。' % label)
+
+        if errors:
+            QMessageBox.warning(self, '报价参数需要检查', '\n'.join(errors))
+            return False
+        return True
 
     def _params(self):
         return QuoteParams(
@@ -204,37 +427,21 @@ class QuotePage(QWidget):
         )
 
     def calc(self):
+        if not self._validate_inputs():
+            return False
         self.result = calc(self._params())
         r = self.result
-        self.table.setRowCount(0)
-        for l in r.lines:
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            self.table.setItem(row, 0, QTableWidgetItem(l.label))
-            self.table.setItem(row, 1, QTableWidgetItem(l.detail))
-            if l.kind == 'info':
-                val = '%d 张' % int(l.amount)
-            elif l.kind == 'unit':
-                val = '¥ %.4f' % l.amount
-            else:
-                val = '¥ %.2f' % l.amount
-            item = QTableWidgetItem(val)
-            if l.kind in ('total', 'unit'):
-                f = item.font()
-                f.setBold(True)
-                item.setFont(f)
-                item.setForeground(Qt.red)
-            self.table.setItem(row, 2, item)
-        self.summary.setText('%s\n合计大写：%s' % (r.note, rmb_upper(r.total)))
-        # 仪表盘统计卡片
         self.stat_total_val.setText('¥%.2f' % r.total)
-        self.stat_unit_val.setText('¥%.4f' % (r.unit_price or 0))
-        subtotal = next((l.amount for l in r.lines if l.kind == 'subtotal'), 0)
-        self.stat_total_note.setText('成本 ¥%.2f' % subtotal)
-        self.stat_sheet_val.setText('%d' % r.sheets_needed)
-        self.stat_sheet_note.setText('%.3f 令' % r.reams)
-        self.stat_color_val.setText('%.3f' % r.color_reams)
-        self.stat_color_note.setText('%d 色 × %d 面' % (self.colors.currentData() or 0, self.sides.currentData() or 0))
+        self.stat_unit_val.setText('¥%.4f' % r.unit_price)
+        self.summary.setText('合计大写  %s' % rmb_upper(r.total))
+        self.usage.setText('用纸  %d 张（%.3f 令）    色令  %.3f（%d 色 × %d 面）' %
+                           (r.sheets_needed, r.reams, r.color_reams,
+                            self.colors.currentData(), self.sides.currentData()))
+        self.usage.setToolTip(next((line.detail for line in r.lines if line.kind == 'info'), ''))
+        self.pages.setCurrentWidget(self.table)
+        self.table.display(r)
+        self._set_note(r.note, '未填' in r.note)
+        return True
 
     def pull_from_impose(self):
         """从拼版页带入：每版件数（删过盒位按有效数）、数量、放数、纸尺；制版页带入盒型提示。"""
@@ -277,7 +484,8 @@ class QuotePage(QWidget):
 
     def export_pdf(self):
         """把当前报价导出为 A4 报价单 PDF（先重算，保证与屏幕一致）。"""
-        self.calc()
+        if not self.calc():
+            return
         meta = {
             'customer': self.ed_customer.text().strip(),
             'product': self._product_desc(),

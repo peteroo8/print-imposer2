@@ -1,86 +1,50 @@
 # -*- coding: utf-8 -*-
-"""印刷制版工作台 —— 单窗口工作台布局（参照千牛）：左侧导航 + 顶栏 + 内容区 + 底部状态栏。
-
-页面顺序：工作台 / 制版 / 拼版 / 报价。
-
-- 左侧导航可折叠成纯图标栏；选中项左侧有橙色指示条。
-- 顶栏：页名、盒型快搜（选中即跳到制版页并切盒型）、日期。
-- 状态栏：随页面切换给出操作提示；快搜等动作的结果也在这里反馈。
-- persist=True 时记住上次停留的页面和导航折叠状态，存程序目录下的 data/ui_state.json
-  （旧版本存在 ~/.printworkbench_ui.json，首次启动自动搬过来）。
-  直接构造 Workbench()（自检脚本、二次开发）不读也不写这个文件。
-"""
+"""拼版设计工坊：按项目 → 设计 → 拼版 → 报价组织的桌面工作流。"""
 import datetime
+import os
 import sys
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QFrame, QStackedWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QPushButton, QButtonGroup, QWidget, QSizePolicy,
-    QLineEdit, QCompleter,
 )
-from PySide6.QtGui import QFont, QIcon, QPainter, QColor
-from PySide6.QtCore import Qt, QSize, QRectF
+from PySide6.QtGui import QFont, QIcon
+from PySide6.QtCore import Qt, QSize, QEvent
 
-from ui import theme
-from ui import icons
+from ui import theme, icons
 from ui.plate_page import PlatePage
-from ui.client_page import ClientPage
 from ui.impose_page import ImposePage
 from ui.quote_page import QuotePage
-from ui.home_page import HomePage
+from ui.project_page import ProjectPage
+from ui.drop_target import ArtworkDropTarget
 from core import appdata
 from core.dieline import KIND_LIST, KIND_NAMES
 
-# key, 页名, 图标名, 状态栏提示
+
 PAGES = (
-    ('home', '工作台', 'home', '概览当前状态；从「制版」开始，或直接用首页的快捷操作'),
-    ('plate', '制版', 'plate', '选盒型 → 填长宽高 → 画板精修 → 导出刀版（PDF / DXF / SVG）'),
-    ('client', '客户稿', 'cube', '打开客户的 PDF / 图片 → 看整页彩稿 → 套盒型看 3D 效果（图案不导出）'),
-    ('impose', '拼版', 'impose', '输入产品长宽即可出大版；纸张、出血、叼口在「高级选项」里调整'),
-    ('quote', '报价', 'quote', '单价全部自填，系统只算用纸量与数量；可从拼版结果带入'),
+    ('home', '项目', 'home', '新建盒型设计、导入客户稿或直接试排'),
+    ('plate', '设计', 'plate', '选择结构、调整成品尺寸，精修刀线并进行检查'),
+    ('impose', '拼版', 'impose', '自动排版、比较纸张、调整盒位并导出大版'),
+    ('quote', '报价', 'quote', '带入拼版数量，填写成本并生成报价单'),
 )
 PAGE_TITLES = {k: t for k, t, _i, _h in PAGES}
 PAGE_HINTS = {k: h for k, _t, _i, h in PAGES}
-
-NAV_WIDE, NAV_NARROW = 208, 60
-VERSION = 'v1.0'
+VERSION = 'v3.5'
+CUSTOM_ARTWORK_EXTENSIONS = {'.pdf', '.ai', '.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff'}
 
 
 class NavItem(QPushButton):
-    """导航项：底色和左侧橙色指示条自己画，文字 / 图标交给样式表。"""
+    """Horizontal stage button; its style is fully controlled by the application theme."""
 
     def __init__(self, key, label, icon_name, parent=None):
-        super().__init__(parent)
+        super().__init__(label, parent)
         self.key = key
-        self.label = label
-        self.icon_name = icon_name
         self.setProperty('Nav', True)
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip(label)
-        self.setIconSize(QSize(18, 18))
-        self.toggled.connect(self._retint)
-        self._retint(False)
-
-    def _retint(self, on):
-        color = theme.ACCENT if on else theme.NAV_TEXT
-        self.setIcon(icons.icon(self.icon_name, color, self.iconSize().width()))
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setPen(Qt.NoPen)
-        r = QRectF(self.rect())
-        if self.isChecked():
-            p.setBrush(QColor(theme.ACCENT_SOFT))
-            p.drawRoundedRect(r, 8, 8)
-            p.setBrush(QColor(theme.ACCENT))
-            p.drawRoundedRect(QRectF(0, (r.height() - 16) / 2, 3, 16), 1.5, 1.5)
-        elif self.underMouse():
-            p.setBrush(QColor(theme.NAV_HOVER))
-            p.drawRoundedRect(r, 8, 8)
-        p.end()
-        super().paintEvent(event)
+        self.setIconSize(QSize(17, 17))
+        self.setIcon(icons.icon(icon_name, '#a9bac7', 17))
 
 
 class Workbench(QMainWindow):
@@ -89,284 +53,347 @@ class Workbench(QMainWindow):
         self.persist = bool(persist)
         self.nav_collapsed = False
         self.current_key = 'home'
-        self.setWindowTitle('印刷制版工作台  %s' % VERSION)
-        # 窗口图标 = 橙色圆角底 + 白色刀版图形（透明底上的白图形在任务栏上看不见）
+        self.setWindowTitle('拼版设计工坊  %s' % VERSION)
+        self.setAcceptDrops(True)
         self.setWindowIcon(QIcon(icons.pixmap('plate', '#ffffff', 32, badge=theme.ACCENT)))
         screen = QApplication.primaryScreen().availableGeometry()
-        w = min(1360, max(900, screen.width() - 40))
-        h = min(840, max(620, screen.height() - 60))
-        self.resize(w, h)
+        self.resize(min(1440, max(1040, screen.width() - 40)),
+                    min(900, max(680, screen.height() - 60)))
         self.setFont(QFont('Microsoft YaHei', 10))
 
         central = QWidget()
         root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-
         self.nav_frame = self._build_nav()
+        root.addWidget(self.nav_frame, 0)
 
-        right = QVBoxLayout()
-        right.setContentsMargins(0, 0, 0, 0)
-        right.setSpacing(0)
-        right.addWidget(self._build_topbar())
+        workspace = QWidget()
+        workspace.setObjectName('Workspace')
+        work_layout = QVBoxLayout(workspace)
+        work_layout.setContentsMargins(0, 0, 0, 0)
+        work_layout.setSpacing(0)
+        work_layout.addWidget(self._build_topbar())
 
         self.stack = QStackedWidget()
-        # 不让某一页（如报价表格）的最小高度撑大整个内容区，否则其它页底部控件会被裁掉
         self.stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.plate = PlatePage()
-        self.client = ClientPage(self.plate)
+        self.client = self.plate.client_workspace
         self.impose = ImposePage(self.plate)
         self.quote = QuotePage(self.plate, self.impose)
-        self.home = HomePage(self.plate, self.impose, self.quote)
+        self.home = ProjectPage(self.plate, self.impose, self.quote)
         self.home.enter_requested.connect(self.show_page)
         self.home.action_requested.connect(self.run_action)
         self.home.kind_requested.connect(lambda k: self.jump_to_kind(KIND_NAMES[k]))
+        self.home.design_requested.connect(self._start_design)
+        self.home.impose_requested.connect(self._start_impose)
+        self.home.client_requested.connect(self._open_client)
+        self.home.artwork_drop.paths_dropped.connect(self._open_dropped_artwork)
         self.page_map = {
             'home': self.home,
             'plate': self.plate,
-            'client': self.client,
+            'client': self.plate,  # customer artwork is a tab within the design workspace
             'impose': self.impose,
             'quote': self.quote,
         }
-        for p in (self.home, self.plate, self.client, self.impose, self.quote):
-            self.stack.addWidget(p)
-        right.addWidget(self.stack, 1)
-        right.addWidget(self._build_statusbar())
-
-        root.addWidget(self.nav_frame)
-        root.addLayout(right, 1)
+        for page in (self.home, self.plate, self.impose, self.quote):
+            self.stack.addWidget(page)
+        work_layout.addWidget(self.stack, 1)
+        work_layout.addWidget(self._build_statusbar())
+        root.addWidget(workspace, 1)
         self.setCentralWidget(central)
-        # 必须等页面挂到主窗口对象树后再统一居中：此时 findChildren 才能遍历到各页控件
+
+        # 文件拖到窗口任意位置时显示明确的落点提示；导入由下面的事件过滤器统一处理。
+        self.drop_overlay = QFrame(central)
+        self.drop_overlay.setObjectName('FileDropOverlay')
+        self.drop_overlay.setAttribute(Qt.WA_StyledBackground, True)
+        self.drop_overlay.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        overlay_layout = QVBoxLayout(self.drop_overlay)
+        overlay_layout.setAlignment(Qt.AlignCenter)
+        overlay_title = QLabel('松开鼠标，导入客户稿')
+        overlay_title.setObjectName('FileDropTitle')
+        overlay_subtitle = QLabel('支持 PDF · AI · PNG · JPG · BMP · TIFF')
+        overlay_subtitle.setObjectName('FileDropSubtitle')
+        overlay_layout.addWidget(overlay_title, 0, Qt.AlignCenter)
+        overlay_layout.addWidget(overlay_subtitle, 0, Qt.AlignCenter)
+        self.drop_overlay.setGeometry(central.rect())
+        self.drop_overlay.hide()
+        for widget in self.findChildren(QWidget):
+            # Qt 只把文件拖放事件送给明确接受拖放的控件；让主工作区的各个页面和控件
+            # 都成为目标，避免只有客户稿/3D 页里的专用框能收到文件。
+            parent = widget.parentWidget()
+            inside_drop_target = isinstance(widget, ArtworkDropTarget)
+            while parent is not None and not inside_drop_target:
+                inside_drop_target = isinstance(parent, ArtworkDropTarget)
+                parent = parent.parentWidget()
+            if inside_drop_target:
+                continue
+            widget.setAcceptDrops(True)
+            widget.installEventFilter(self)
+
         theme.center_combos(self)
         theme.center_forms(self)
-
         self._apply_state(self._load_state())
 
-    # ── 左侧导航 ────────────────────────────────
-    def _build_nav(self):
-        nav = QFrame()
-        nav.setObjectName('SideBar')
-        nav.setFixedWidth(NAV_WIDE)
-        nv = QVBoxLayout(nav)
-        nv.setContentsMargins(10, 12, 10, 12)
-        nv.setSpacing(2)
-
-        brand = QHBoxLayout()
-        brand.setSpacing(8)
-        logo = QLabel()
-        logo.setPixmap(icons.pixmap('plate', '#ffffff', 20, badge=theme.ACCENT))
-        logo.setFixedSize(34, 34)
-        logo.setAlignment(Qt.AlignCenter)
-        self.brand_text = QWidget()
-        bt = QVBoxLayout(self.brand_text)
-        bt.setContentsMargins(0, 0, 0, 0)
-        bt.setSpacing(0)
-        name = QLabel('印刷制版工作台')
-        name.setObjectName('BrandName')
-        sub = QLabel('PRINT WORKBENCH')
-        sub.setObjectName('BrandSub')
-        bt.addWidget(name)
-        bt.addWidget(sub)
-        brand.addWidget(logo)
-        brand.addWidget(self.brand_text)
-        nv.addLayout(brand)
-        nv.addSpacing(16)
-
-        self.nav_section = QLabel('工作区')
-        self.nav_section.setObjectName('NavSection')
-        nv.addWidget(self.nav_section)
-        self.nav_group = QButtonGroup()
-        self.nav_group.setExclusive(True)
-        for key, title, ic, _hint in PAGES:
-            b = NavItem(key, title, ic)
-            b.clicked.connect(lambda _, k=key: self.show_page(k))
-            self.nav_group.addButton(b)
-            setattr(self, 'nav_' + key, b)
-            nv.addWidget(b)
-        nv.addStretch(1)
-
-        user = QHBoxLayout()
-        user.setSpacing(8)
-        avatar = QLabel()
-        avatar.setPixmap(icons.pixmap('user', theme.ACCENT, 16, badge=theme.ACCENT_SOFT))
-        avatar.setFixedSize(30, 30)
-        avatar.setAlignment(Qt.AlignCenter)
-        self.user_text = QWidget()
-        ut = QVBoxLayout(self.user_text)
-        ut.setContentsMargins(0, 0, 0, 0)
-        ut.setSpacing(0)
-        un = QLabel('本机用户')
-        un.setObjectName('NavUserName')
-        us = QLabel('数据不上传')
-        us.setObjectName('NavUserSub')
-        ut.addWidget(un)
-        ut.addWidget(us)
-        user.addWidget(avatar)
-        user.addWidget(self.user_text)
-        nv.addLayout(user)
-        return nav
-
-    def toggle_nav(self, collapsed=None):
-        """折叠 / 展开左侧导航。不传参数则在两种状态间切换。"""
-        collapsed = (not self.nav_collapsed) if collapsed is None else bool(collapsed)
-        if collapsed == self.nav_collapsed:
-            return
-        self.nav_collapsed = collapsed
-        narrow = NAV_NARROW if collapsed else NAV_WIDE
-        self.nav_frame.setFixedWidth(narrow)
-        for w in (self.brand_text, self.nav_section, self.user_text):
-            w.setVisible(not collapsed)
-        # 展开时图标靠左、文字紧跟其后；折叠后两侧留白相等，图标正好居中
-        pad = 10 if not collapsed else (narrow - 20 - 20) // 2
-        self.nav_frame.setStyleSheet('QPushButton[Nav="true"] { padding: 0 %dpx; }' % pad)
-        for key, title, ic, _hint in PAGES:
-            b = getattr(self, 'nav_' + key)
-            b.setIconSize(QSize(20, 20) if collapsed else QSize(18, 18))
-            b.setText('' if collapsed else title)
-            b._retint(b.isChecked())
-        self.btn_menu.setToolTip('展开左侧导航' if collapsed else '折叠左侧导航')
-
-    # ── 顶栏 ────────────────────────────────────
     def _build_topbar(self):
         bar = QFrame()
         bar.setObjectName('TopBar')
-        bar.setFixedHeight(46)
+        bar.setFixedHeight(62)
         h = QHBoxLayout(bar)
-        h.setContentsMargins(10, 0, 16, 0)
-        h.setSpacing(6)
-
-        self.btn_menu = QPushButton()
-        self.btn_menu.setProperty('Ghost', True)
-        self.btn_menu.setIcon(icons.icon('menu', theme.NAV_TEXT, 18))
-        self.btn_menu.setIconSize(QSize(18, 18))
-        self.btn_menu.setFixedSize(30, 30)
-        self.btn_menu.setToolTip('折叠左侧导航')
-        self.btn_menu.clicked.connect(lambda: self.toggle_nav())
-        h.addWidget(self.btn_menu)
-
-        self.btn_crumb_home = QPushButton('工作台')
-        self.btn_crumb_home.setProperty('Link', True)
-        self.btn_crumb_home.setToolTip('回到工作台首页')
-        self.btn_crumb_home.clicked.connect(lambda: self.show_page('home'))
-        self.lbl_crumb_sep = QLabel('/')
-        self.lbl_crumb_sep.setObjectName('CrumbSep')
-        self.top_title = QLabel('工作台')
+        h.setContentsMargins(26, 0, 28, 0)
+        h.setSpacing(12)
+        self.top_title = QLabel('项目')
         self.top_title.setObjectName('CrumbCur')
-        h.addWidget(self.btn_crumb_home)
-        h.addWidget(self.lbl_crumb_sep)
         h.addWidget(self.top_title)
         h.addStretch(1)
-
-        # 盒型快搜：下拉按「包含」匹配，选中即跳到制版页并切换盒型
-        self.search = QLineEdit()
-        self.search.setProperty('Search', True)
-        self.search.setPlaceholderText('搜索盒型，如：飞机盒')
-        self.search.setFixedWidth(220)
-        self.search.setClearButtonEnabled(True)
-        self.search.addAction(icons.icon('search', theme.TEXT_SUB, 16), QLineEdit.LeadingPosition)
-        self.search.setToolTip('输入盒型名称，回车或从下拉里选中：跳到「制版」页并切换到该盒型')
-        names = [KIND_NAMES[k] for k in KIND_LIST]
-        self._kind_by_name = dict(zip(names, KIND_LIST))
-        comp = QCompleter(names, self.search)
-        comp.setCaseSensitivity(Qt.CaseInsensitive)
-        comp.setFilterMode(Qt.MatchContains)
-        comp.setMaxVisibleItems(12)
-        self.search.setCompleter(comp)
-        comp.activated.connect(self._on_search)
-        self.search.returnPressed.connect(self._on_search_enter)
-        h.addWidget(self.search)
-
-        d = datetime.date.today()
-        self.lbl_date = QLabel('%d月%d日 周%s' % (d.month, d.day, '一二三四五六日'[d.weekday()]))
+        local = QLabel('本机工作区')
+        local.setObjectName('WorkspaceChip')
+        h.addWidget(local)
+        self.lbl_date = QLabel(datetime.date.today().strftime('%Y.%m.%d'))
         self.lbl_date.setObjectName('TopDate')
         h.addWidget(self.lbl_date)
         return bar
 
-    def _on_search(self, text):
-        if self.jump_to_kind(text):
-            self.search.clear()
+    def _build_nav(self):
+        nav = QFrame()
+        nav.setObjectName('StageBar')
+        nav.setFixedWidth(226)
+        nav.setAttribute(Qt.WA_StyledBackground, True)
+        row = QVBoxLayout(nav)
+        row.setContentsMargins(17, 20, 17, 18)
+        row.setSpacing(7)
 
-    def _on_search_enter(self):
-        text = self.search.text().strip()
-        if not text:
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(4, 2, 0, 18)
+        brand_row.setSpacing(10)
+        logo = QLabel()
+        logo.setPixmap(icons.pixmap('plate', '#ffffff', 21, badge=theme.ACCENT))
+        logo.setFixedSize(38, 38)
+        logo.setAlignment(Qt.AlignCenter)
+        brand_row.addWidget(logo)
+        brand = QVBoxLayout()
+        brand.setContentsMargins(0, 0, 0, 0)
+        brand.setSpacing(1)
+        name = QLabel('拼版设计工坊')
+        name.setObjectName('BrandName')
+        sub = QLabel('PLATEFLOW STUDIO')
+        sub.setObjectName('BrandSub')
+        brand.addWidget(name)
+        brand.addWidget(sub)
+        brand_row.addLayout(brand, 1)
+        row.addLayout(brand_row)
+
+        section = QLabel('工作流程')
+        section.setObjectName('NavSection')
+        row.addWidget(section)
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+        for key, title, icon_name, _hint in PAGES:
+            button = NavItem(key, title, icon_name, nav)
+            button.clicked.connect(lambda _checked=False, k=key: self.show_page(k))
+            self.nav_group.addButton(button)
+            setattr(self, 'nav_' + key, button)
+            row.addWidget(button)
+        # Compatibility alias for the former separate customer-artwork destination.
+        self.nav_client = self.nav_plate
+        self.nav_ai = None
+
+        row.addStretch(1)
+        footer = QFrame()
+        footer.setObjectName('SidebarFooter')
+        footer.setAttribute(Qt.WA_StyledBackground, True)
+        footer_layout = QVBoxLayout(footer)
+        footer_layout.setContentsMargins(12, 11, 12, 11)
+        footer_layout.setSpacing(5)
+        footer_title = QLabel('生产工作台')
+        footer_title.setObjectName('SidebarFooterTitle')
+        footer_note = QLabel('设计 · 拼版 · 报价')
+        footer_note.setObjectName('SidebarFooterNote')
+        footer_layout.addWidget(footer_title)
+        footer_layout.addWidget(footer_note)
+        row.addWidget(footer)
+        version = QLabel('%s  ·  数据保存在本机' % VERSION)
+        version.setObjectName('SidebarVersion')
+        version.setAlignment(Qt.AlignCenter)
+        row.addWidget(version)
+        return nav
+
+    def toggle_nav(self, collapsed=None):
+        """Compatibility method for the former collapsible sidebar."""
+        collapsed = (not self.nav_collapsed) if collapsed is None else bool(collapsed)
+        if collapsed == self.nav_collapsed:
             return
-        if not self.jump_to_kind(text):
-            self.notify('未找到与「%s」匹配的盒型（可试试：飞机盒、锁底、书型盒）' % text)
+        self.nav_collapsed = collapsed
+        self.nav_frame.setVisible(not collapsed)
+
+    def _build_statusbar(self):
+        bar = QFrame()
+        bar.setObjectName('StatusBar')
+        bar.setFixedHeight(32)
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(18, 0, 18, 0)
+        dot = QLabel()
+        dot.setObjectName('StatusDot')
+        dot.setFixedSize(7, 7)
+        self.status_label = QLabel('就绪')
+        self.status_label.setObjectName('StatusLabel')
+        right = QLabel('参数化结构 %d 种  ·  数据保存在本机  ·  %s' % (len(KIND_LIST), VERSION))
+        right.setObjectName('StatusRight')
+        h.addWidget(dot)
+        h.addWidget(self.status_label)
+        h.addStretch(1)
+        h.addWidget(right)
+        return bar
+
+    def notify(self, text):
+        self.status_label.setText(text)
+
+    @staticmethod
+    def _artwork_paths(mime):
+        if not mime.hasUrls():
+            return []
+        paths = []
+        for url in mime.urls():
+            path = url.toLocalFile()
+            if path and os.path.isfile(path) and os.path.splitext(path)[1].lower() in CUSTOM_ARTWORK_EXTENSIONS:
+                paths.append(path)
+        return paths
+
+    def eventFilter(self, watched, event):
+        # 主窗口接受文件拖放；过滤器让拖动经过工具栏和页面子控件时也能显示提示。
+        if isinstance(watched, ArtworkDropTarget):
+            return False
+        if event.type() == QEvent.DragEnter:
+            if self._artwork_paths(event.mimeData()):
+                self.drop_overlay.setGeometry(self.centralWidget().rect())
+                self.drop_overlay.show()
+                self.drop_overlay.raise_()
+                event.acceptProposedAction()
+                return True
+        elif event.type() == QEvent.DragMove:
+            if self._artwork_paths(event.mimeData()):
+                event.acceptProposedAction()
+                return True
+        elif event.type() == QEvent.DragLeave:
+            self.drop_overlay.hide()
+            event.accept()
+            return True
+        elif event.type() == QEvent.Drop:
+            paths = self._artwork_paths(event.mimeData())
+            self.drop_overlay.hide()
+            if paths:
+                event.acceptProposedAction()
+                self._open_dropped_artwork(paths)
+                return True
+        return super().eventFilter(watched, event)
+
+    def dragEnterEvent(self, event):
+        if self._artwork_paths(event.mimeData()):
+            self.drop_overlay.setGeometry(self.centralWidget().rect())
+            self.drop_overlay.show()
+            self.drop_overlay.raise_()
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self.drop_overlay.hide()
+        event.accept()
+
+    def dropEvent(self, event):
+        paths = self._artwork_paths(event.mimeData())
+        self.drop_overlay.hide()
+        if paths:
+            event.acceptProposedAction()
+            self._open_dropped_artwork(paths)
+        else:
+            event.ignore()
+
+    def _open_dropped_artwork(self, paths):
+        if len(paths) > 1:
+            self.notify('一次拖入一份客户稿；请重新拖入要查看的文件')
+            return
+        self.show_page('client')
+        if self.client.open_file(paths[0]):
+            self.notify('已导入客户稿：%s' % os.path.basename(paths[0]))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, 'drop_overlay'):
+            self.drop_overlay.setGeometry(self.centralWidget().rect())
+
+    def show_page(self, key):
+        if key not in self.page_map:
+            return
+        display_key = 'plate' if key == 'client' else key
+        self.current_key = key
+        if key == 'home':
+            self.home.refresh()
+        if display_key == 'plate':
+            if key == 'client':
+                self.plate.work_tabs.setCurrentWidget(self.client)
+            elif self.plate.work_tabs.currentWidget() is self.client:
+                self.plate.work_tabs.setCurrentIndex(0)
+        self.stack.setCurrentWidget(self.page_map[key])
+        # 其他工作页各有滚动区，报价页则需要给十行输入和操作栏留出整页高度。
+        self.stack.setMinimumHeight(self.quote.minimumHeight() if key == 'quote' else 0)
+        getattr(self, 'nav_' + display_key).setChecked(True)
+        for nav_key, _title, icon_name, _hint in PAGES:
+            color = '#8ee0d1' if nav_key == display_key else '#a9bac7'
+            getattr(self, 'nav_' + nav_key).setIcon(icons.icon(icon_name, color, 17))
+        self.top_title.setText('客户稿' if key == 'client' else PAGE_TITLES.get(key, key))
+        self.notify(PAGE_HINTS.get(key, '查看客户稿件、识别刀线并预览成型效果'))
 
     def jump_to_kind(self, name):
-        """按名称切换盒型并跳到制版页。找不到返回 False，且不改动当前状态。"""
         name = (name or '').strip()
-        kind = self._kind_by_name.get(name)
-        if kind is None and name:
-            hits = [k for n, k in self._kind_by_name.items() if name in n]
-            if len(hits) == 1:
-                kind = hits[0]
+        kind = next((k for k, label in KIND_NAMES.items() if label == name), None)
+        if kind is None:
+            hits = [k for k, label in KIND_NAMES.items() if name and name in label]
+            kind = hits[0] if len(hits) == 1 else None
         if kind is None:
             return False
         self.show_page('plate')
         self.plate.select_kind(kind)
-        self.notify('已切换到盒型：%s' % KIND_NAMES[kind])
+        self.notify('已载入盒型：%s' % KIND_NAMES[kind])
         return True
 
-    # ── 状态栏 ──────────────────────────────────
-    def _build_statusbar(self):
-        sb = QFrame()
-        sb.setObjectName('StatusBar')
-        sb.setFixedHeight(26)
-        h = QHBoxLayout(sb)
-        h.setContentsMargins(12, 0, 12, 0)
-        h.setSpacing(6)
-        dot = QLabel()
-        dot.setObjectName('StatusDot')
-        dot.setFixedSize(6, 6)
-        self.status_label = QLabel('就绪')
-        self.status_label.setObjectName('StatusLabel')
-        right = QLabel('参数化盒型 %d 种 · 本机运行 · %s' % (len(KIND_LIST), VERSION))
-        right.setObjectName('StatusRight')
-        h.addWidget(dot, 0, Qt.AlignVCenter)
-        h.addWidget(self.status_label)
-        h.addStretch(1)
-        h.addWidget(right)
-        return sb
+    def _start_design(self, kind, length, width, height):
+        self.show_page('plate')
+        self.plate.work_tabs.setCurrentIndex(0)
+        self.plate.select_kind(kind)
+        for key, value in (('L', length), ('W', width), ('H', height)):
+            edit = self.plate.param_edits.get(key)
+            if edit is not None:
+                edit.setText('%g' % value)
+        self.notify('盒型已生成，可继续精修刀线或进行自检')
 
-    def notify(self, text):
-        """在状态栏给出一句反馈（不打断操作）。"""
-        self.status_label.setText(text)
+    def _start_impose(self, width, height, quantity):
+        self.show_page('impose')
+        self.impose.chk_use_plate.setChecked(False)
+        self.impose.ed_prod_w.setText('%g' % width)
+        self.impose.ed_prod_h.setText('%g' % height)
+        self.impose.ed_qty.setText(str(quantity))
+        self.impose.calc()
+        self.notify('已生成尺寸试排；如需完整盒型刀线，请从「设计」进入')
 
-    # ── 切页与动作 ──────────────────────────────
-    def show_page(self, key):
-        if key not in self.page_map:
-            return
-        self.current_key = key
-        if key == 'home':
-            self.home.refresh()
-        self.stack.setCurrentWidget(self.page_map[key])
-        getattr(self, 'nav_' + key).setChecked(True)
-        on_home = (key == 'home')
-        self.btn_crumb_home.setVisible(not on_home)
-        self.lbl_crumb_sep.setVisible(not on_home)
-        self.top_title.setText(PAGE_TITLES[key])
-        self.status_label.setText(PAGE_HINTS[key])
+    def _open_client(self):
+        self.show_page('client')
+        self.client.open_file()
 
     def run_action(self, name):
-        """首页「快捷操作」：切到对应页面并执行。"""
+        """Keep links from the legacy home page working for saved UI state/extensions."""
         if name == 'quick_impose':
             self.show_page('impose')
-            # 这条快捷操作就是来手动输尺寸的：拼版页默认联动制版页，先解开
             self.impose.chk_use_plate.setChecked(False)
             self.impose.ed_prod_w.setFocus()
-            self.impose.ed_prod_w.selectAll()
-            self.notify('填好产品长宽后点「生成拼版图」')
-        elif name == 'edit_current':
+        elif name in ('edit_current', 'check'):
             self.show_page('plate')
-        elif name == 'check':
-            self.show_page('plate')
-            self.plate.check_dieline()
+            if name == 'check':
+                self.plate.check_dieline()
         elif name == 'pull_quote':
             self.show_page('quote')
             self.quote.pull_from_impose()
 
-    # ── 记住上次界面状态（仅 persist=True）──────
     def _state_path(self):
         return appdata.state_path()
 
@@ -374,26 +401,22 @@ class Workbench(QMainWindow):
         if not self.persist:
             return {}
         try:
-            appdata.migrate_dict(appdata.legacy_path(appdata.LEGACY_STATE),
-                                 self._state_path())
+            appdata.migrate_dict(appdata.legacy_path(appdata.LEGACY_STATE), self._state_path())
         except OSError:
             pass
-        st = appdata.read_json(self._state_path(), {})
-        return st if isinstance(st, dict) else {}
+        state = appdata.read_json(self._state_path(), {})
+        return state if isinstance(state, dict) else {}
 
-    def _apply_state(self, st):
-        if st.get('nav_collapsed'):
-            self.toggle_nav(True)
-        key = st.get('page')
+    def _apply_state(self, state):
+        # Start once on the new project flow; carry page choice forward from this revision.
+        key = state.get('page') if state.get('ui_version') == 4 else 'home'
         self.show_page(key if key in self.page_map else 'home')
 
     def _save_state(self):
         try:
-            appdata.write_json_atomic(
-                self._state_path(),
-                {'page': self.current_key, 'nav_collapsed': self.nav_collapsed})
+            appdata.write_json_atomic(self._state_path(), {'page': self.current_key, 'ui_version': 4})
         except OSError:
-            pass   # 状态文件写不进去不影响使用，下次照常打开
+            pass
 
     def closeEvent(self, event):
         if self.persist:
@@ -404,8 +427,8 @@ class Workbench(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     theme.apply(app)
-    w = Workbench(persist=True)
-    w.show()
+    window = Workbench(persist=True)
+    window.show()
     sys.exit(app.exec())
 
 

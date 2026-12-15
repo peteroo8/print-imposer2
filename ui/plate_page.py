@@ -8,9 +8,10 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QLineEdit, QComboBox, QCheckBox, QGroupBox, QFileDialog, QMessageBox,
     QScrollArea, QButtonGroup, QSpinBox, QDoubleSpinBox,
-    QInputDialog, QSplitter, QSizePolicy, QTabWidget,
+    QInputDialog, QSplitter, QSizePolicy, QTabWidget, QToolButton, QMenu,
 )
 from PySide6.QtCore import Qt, QSize, Signal, QTimer
+from PySide6.QtGui import QDoubleValidator
 
 from core.dieline import Seg, Dieline, LINE_CUT, LINE_CREASE, LINE_GLUE, KIND_NAMES, KIND_LIST, box
 from core import kindmeta
@@ -74,12 +75,12 @@ class PlatePage(QWidget):
                 % (moved, self._layouts_path()))
 
     def _build(self):
-        # 外层：一行式页头 + 紧凑统计卡 + 原有工作区
+        # 外层：窄标题区 + 大画布 + 单侧属性栏
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 12, 16, 12)
         outer.setSpacing(10)
         outer.addWidget(theme.page_header(
-            '制版', '参数化盒型 · 精细编辑画板 · 导出刀版', self._refresh_stats))
+            '结构设计', '搜索盒型并调整尺寸；画板工具按需展开', self._refresh_stats))
 
         stats = QHBoxLayout()
         stats.setSpacing(12)
@@ -93,7 +94,11 @@ class PlatePage(QWidget):
             '我的版式', '0', '个本机稿', 'violet', 'layers')
         for c in (self.stat_kinds, self.stat_segs, self.stat_size, self.stat_custom):
             stats.addWidget(c, 1)
-        outer.addLayout(stats)
+        # Keep the existing live counters available to the model while removing the
+        # dashboard strip from the production canvas.
+        stats_host = QWidget(self)
+        stats_host.setLayout(stats)
+        stats_host.hide()
 
         body = QWidget()
         root = QHBoxLayout(body)
@@ -135,7 +140,18 @@ class PlatePage(QWidget):
         self.kind_search.setClearButtonEnabled(True)
         self.kind_search.setToolTip('输入盒型名或关键字过滤；清空(K 或 ×)恢复全部')
         self.kind_search.textChanged.connect(self._filter_kinds)
-        gb2.addWidget(self.kind_search)
+        self.kind_search.setVisible(False)
+        self.kind_combo = QComboBox()
+        self.kind_combo.setEditable(True)
+        self.kind_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.kind_combo.addItem('选择盒型…', '')
+        for k in KIND_LIST:
+            self.kind_combo.addItem(KIND_NAMES[k], k)
+        self.kind_combo.lineEdit().setPlaceholderText('搜索盒型名称')
+        self.kind_combo.setToolTip('输入盒型名称快速搜索，或从列表选择')
+        self.kind_combo.activated.connect(
+            lambda i: self.select_kind(self.kind_combo.itemData(i)) if self.kind_combo.itemData(i) else None)
+        gb2.addWidget(self.kind_combo)
 
         self.kind_buttons = {}
         self._kind_groups = []
@@ -157,6 +173,8 @@ class PlatePage(QWidget):
                 gl.addWidget(b, i, 0)
             self._kind_groups.append((gbox, _kinds))
             gb2.addWidget(gbox)
+            # Use one searchable selector instead of an always-open wall of box-type buttons.
+            gbox.setVisible(False)
         lib_box.addWidget(g_param)
         lib_box.addStretch(1)
         lib_scroll.setWidget(lib_host)
@@ -168,10 +186,9 @@ class PlatePage(QWidget):
 
         # ── 中：可编辑画板 + 工具栏 ──
         mid = QVBoxLayout()
-        # 工具行自动换行，窄窗口也不会把按钮挤出可视区
+        # The canvas exposes three common tools; specialist tools live in one menu.
         tools = QVBoxLayout()
         tool_head = QHBoxLayout()
-        tool_head.addWidget(QLabel('工具：'))
         tool_grid = QGridLayout()
         self.tool_group = QButtonGroup()
         self.tool_buttons = {}
@@ -193,7 +210,25 @@ class PlatePage(QWidget):
             self.tool_buttons[key] = b
             tool_grid.addWidget(b, i // 6, i % 6)
         self.tool_buttons['select'].setChecked(True)
-        tool_head.addLayout(tool_grid, 1)
+        draw_menu = QMenu(self)
+        for key, label in (('pan', '抓手 / 平移'), ('circle', '圆形 / 椭圆'),
+                           ('guide', '辅助线'), ('erase', '点删除')):
+            draw_menu.addAction(label, lambda _checked=False, k=key: self.set_tool(k))
+            tool_grid.removeWidget(self.tool_buttons[key])
+            self.tool_buttons[key].setParent(self)
+            self.tool_buttons[key].setVisible(False)
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(6)
+        for key in ('select', 'line', 'rect'):
+            tool_grid.removeWidget(self.tool_buttons[key])
+            toolbar.addWidget(self.tool_buttons[key])
+        self.btn_draw_more = QToolButton()
+        self.btn_draw_more.setText('其他绘图工具')
+        self.btn_draw_more.setPopupMode(QToolButton.InstantPopup)
+        self.btn_draw_more.setMenu(draw_menu)
+        toolbar.addWidget(self.btn_draw_more)
+        toolbar.addStretch(1)
+        tool_head.addLayout(toolbar, 1)
         tools.addLayout(tool_head)
 
         kind_row = QHBoxLayout()
@@ -202,52 +237,55 @@ class PlatePage(QWidget):
         self.cb_kind.addItems([KIND_NAME[LINE_CUT], KIND_NAME[LINE_CREASE], KIND_NAME[LINE_GLUE]])
         self.cb_kind.currentIndexChanged.connect(self._kind_changed)
         kind_row.addWidget(self.cb_kind)
+        self.cb_snap = QCheckBox('吸附')
+        self.cb_snap.setChecked(True)
+        self.cb_snap.setToolTip('开启后吸附网格、端点、中点和辅助线')
+        self.cb_snap.stateChanged.connect(self.toggle_snap)
+        kind_row.addWidget(self.cb_snap)
         kind_row.addStretch(1)
         tools.addLayout(kind_row)
         mid.addLayout(tools)
 
-        action = QGridLayout()
-        for i, (text, slot, tip) in enumerate((
-            ('全选', self.canvas_select_all, 'Ctrl+A 选中全部线段'),
-            ('删除', self.canvas_delete, 'Del 删除选中线段 / 辅助线'),
-            ('撤销', self.canvas_undo, 'Ctrl+Z'),
-            ('重做', self.canvas_redo, 'Ctrl+Y'),
-            ('清空', self.canvas_clear, '清空画板；可撤销'),
-        )):
-            b = QPushButton(text); b.clicked.connect(slot); b.setToolTip(tip)
-            b.setMinimumHeight(23)
-            action.addWidget(b, i // 6, i % 6)
-        mid.addLayout(action)
-
-        action2 = QGridLayout()
-        i = 0
-        for text, slot, tip in (
-            ('复制', self.canvas_copy, 'Ctrl+C'),
-            ('粘贴', self.canvas_paste, 'Ctrl+V，默认偏移 10mm'),
-            ('左右镜像', self.canvas_mirror_v, '以选中范围中心生成左右镜像副本'),
-            ('上下镜像', self.canvas_mirror_h, '以选中范围中心生成上下镜像副本'),
-            ('旋转', self.canvas_rotate, '按角度生成旋转副本'),
-            ('阵列', self.canvas_array, '按行列和间距生成副本'),
-            ('偏移线', self.canvas_offset, '生成指定距离的平行线'),
-            ('打断', self.canvas_break, '从中点拆成两段'),
-            ('去重', self.canvas_dedup, '删除零长线和完全重复的线'),
+        edit_menu = QMenu(self)
+        edit_menu.addAction('全选线段', self.canvas_select_all)
+        edit_menu.addAction('清空画板', self.canvas_clear)
+        edit_menu.addSeparator()
+        for label, slot in (
+            ('复制', self.canvas_copy), ('粘贴', self.canvas_paste),
+            ('左右镜像', self.canvas_mirror_v), ('上下镜像', self.canvas_mirror_h),
+            ('旋转', self.canvas_rotate), ('阵列复制', self.canvas_array),
+            ('偏移线', self.canvas_offset), ('打断线段', self.canvas_break),
+            ('删除重复线', self.canvas_dedup),
         ):
-            b = QPushButton(text); b.clicked.connect(slot); b.setToolTip(tip)
-            b.setMinimumHeight(23)
-            action2.addWidget(b, i // 6, i % 6); i += 1
+            edit_menu.addAction(label, slot)
+        edit_menu.addSeparator()
         self.cb_align = QComboBox()
         self.cb_align.addItems(['左对齐', '右对齐', '水平居中', '顶对齐', '底对齐', '垂直居中'])
         self.cb_align.setToolTip('按选中范围对齐多条线')
-        action2.addWidget(self.cb_align, i // 6, i % 6); i += 1
-        b_align = QPushButton('对齐'); b_align.clicked.connect(self.canvas_align)
-        b_align.setMinimumHeight(23)
-        action2.addWidget(b_align, i // 6, i % 6); i += 1
-        self.cb_snap = QCheckBox('吸附 1mm')
-        self.cb_snap.setChecked(True)
-        self.cb_snap.setToolTip('关闭后可自由落点；开启时吸附网格、端点、中点、辅助线')
-        self.cb_snap.stateChanged.connect(self.toggle_snap)
-        action2.addWidget(self.cb_snap, i // 6, i % 6)
-        mid.addLayout(action2)
+        self.cb_align.setParent(self)
+        self.cb_align.hide()
+        align_menu = edit_menu.addMenu('对齐选中线段')
+        for index, label in enumerate(['左对齐', '右对齐', '水平居中', '顶对齐', '底对齐', '垂直居中']):
+            align_menu.addAction(label, lambda _checked=False, i=index:
+                                 (self.cb_align.setCurrentIndex(i), self.canvas_align()))
+
+        edit_bar = QHBoxLayout()
+        self.btn_undo = QPushButton('撤销')
+        self.btn_undo.clicked.connect(self.canvas_undo)
+        self.btn_redo = QPushButton('重做')
+        self.btn_redo.clicked.connect(self.canvas_redo)
+        self.btn_delete = QPushButton('删除选中')
+        self.btn_delete.clicked.connect(self.canvas_delete)
+        edit_bar.addWidget(self.btn_undo)
+        edit_bar.addWidget(self.btn_redo)
+        edit_bar.addWidget(self.btn_delete)
+        self.btn_edit_more = QToolButton()
+        self.btn_edit_more.setText('更多编辑')
+        self.btn_edit_more.setPopupMode(QToolButton.InstantPopup)
+        self.btn_edit_more.setMenu(edit_menu)
+        edit_bar.addWidget(self.btn_edit_more)
+        edit_bar.addStretch(1)
+        mid.addLayout(edit_bar)
 
         self.canvas = DielineCanvas()
         self.canvas.setMinimumWidth(420)
@@ -258,7 +296,7 @@ class PlatePage(QWidget):
         self.hover_label.setAlignment(Qt.AlignCenter)
         self.hover_label.setStyleSheet('font-size:11px;')
         mid.addWidget(self.hover_label)
-        mid.addWidget(QLabel('黑实线=刀线　蓝虚线=压痕　红点线=糊口/粘口　橙色=选中'))
+        mid.addWidget(QLabel('黑实线=刀线　蓝虚线=压痕　红点线=糊口/粘口　青绿色=选中'))
 
         # ── 右：AI 助手 + 参数面板 + 元素属性 + 导出 ──
         right = QVBoxLayout()
@@ -269,6 +307,11 @@ class PlatePage(QWidget):
         rh = QWidget()
         rb = QVBoxLayout(rh)
         rb.setContentsMargins(2, 2, 2, 2)
+
+        # Move the searchable structure selector into the inspector. This replaces
+        # the old three-column library/canvas/properties arrangement with a wide canvas.
+        lib_box.removeWidget(g_param)
+        rb.addWidget(g_param)
 
         # AI 助手是主窗口左侧导航第四页（Ctrl+Shift+A 切换），不在制版页内嵌面板。
 
@@ -328,19 +371,17 @@ class PlatePage(QWidget):
         self.cb_custom.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.cb_custom.setMinimumWidth(70)
         crow.addWidget(self.cb_custom, 1)
-        for text, slot, tip in (
-            ('保存', self.save_custom_layout, '把当前画板存到本机'),
-            ('加载', self.load_custom_layout, '加载后隐藏参数面板，避免手工线被覆盖'),
-            ('删除', self.delete_custom_layout, '只删除本机保存的手工版式'),
-        ):
-            b = QPushButton(text); b.clicked.connect(slot); b.setToolTip(tip)
-            crow.addWidget(b)
+        layout_menu = QMenu(self)
+        layout_menu.addAction('保存当前版式', self.save_custom_layout)
+        layout_menu.addAction('加载已保存版式', self.load_custom_layout)
+        layout_menu.addAction('删除已保存版式', self.delete_custom_layout)
+        self.btn_layout_menu = QToolButton()
+        self.btn_layout_menu.setText('版式操作')
+        self.btn_layout_menu.setPopupMode(QToolButton.InstantPopup)
+        self.btn_layout_menu.setMenu(layout_menu)
+        crow.addWidget(self.btn_layout_menu)
         cl.addLayout(crow)
-        cnote = QLabel('只保存你自己画完/改完的稿；不是客户 AI 快照，也不进参数化盒型库。\n'
-                       '加载后参数面板会隐藏；要重新调结构参数，请从左侧重选盒型。')
-        cnote.setWordWrap(True)
-        cnote.setStyleSheet('font-size:10px;')
-        cl.addWidget(cnote)
+        g_custom.setToolTip('只在本机保存手工版式；加载后参数面板会收起，避免覆盖手工线。')
         rb.addWidget(g_custom)
 
         self.info = QLabel('')
@@ -355,26 +396,43 @@ class PlatePage(QWidget):
         rb.addWidget(self.issue)
 
         btnrow = QHBoxLayout()
-        b1 = QPushButton('导出刀版 PDF'); b1.setProperty('Primary', True); b1.clicked.connect(self.export_pdf)
-        b2 = QPushButton('SVG'); b2.clicked.connect(self.export_svg)
-        b3 = QPushButton('DXF'); b3.setToolTip('DXF R12，刀线/压痕/糊口分层'); b3.clicked.connect(self.export_dxf_file)
-        b4 = QPushButton('CF2'); b4.setToolTip('CF2 刀模行业格式（刀线/压痕，糊口标示不导出）；\n请先让刀模厂试开一次再投产')
-        b4.clicked.connect(self.export_cf2_file)
-        btnrow.addWidget(b1); btnrow.addWidget(b2); btnrow.addWidget(b3); btnrow.addWidget(b4)
+        b1 = QPushButton('导出生产刀版 PDF')
+        b1.setProperty('Primary', True)
+        b1.clicked.connect(self.export_pdf)
+        btnrow.addWidget(b1, 1)
+        export_menu = QMenu(self)
+        export_menu.addAction('导出 SVG', self.export_svg)
+        export_menu.addAction('导出 DXF（刀线分层）', self.export_dxf_file)
+        export_menu.addAction('导出 CF2（刀模格式）', self.export_cf2_file)
+        self.btn_export_more = QToolButton()
+        self.btn_export_more.setText('其他格式')
+        self.btn_export_more.setPopupMode(QToolButton.InstantPopup)
+        self.btn_export_more.setMenu(export_menu)
+        btnrow.addWidget(self.btn_export_more)
         rb.addLayout(btnrow)
         self.btn_check = QPushButton('刀版自检'); self.btn_check.clicked.connect(self.check_dieline)
-        rb.addWidget(self.btn_check)
+        self.btn_check.setParent(self); self.btn_check.hide()
         self.btn_3d = QPushButton('3D 成型预览')
         self.btn_3d.setToolTip('按当前刀版沿压痕真实折起，看成型后的立体效果\n'
                                '折叠滑杆可从平摊拖到成型 · 拖拽旋转 · 滚轮缩放 · 双击复位')
         self.btn_3d.clicked.connect(self.preview_3d)
-        rb.addWidget(self.btn_3d)
+        self.btn_3d.setParent(self); self.btn_3d.hide()
         self.btn_import = QPushButton('导入客户刀版')
         self.btn_import.setToolTip(
             '优先读取客户 PDF / AI 里的 dao / Die cut 专色刀线层。\n'
             '没有专色层时自动打开「客户稿识别」，从彩稿提取刀线、识别盒型并预览 3D')
         self.btn_import.clicked.connect(self.import_die_file)
-        rb.addWidget(self.btn_import)
+        self.btn_import.setParent(self); self.btn_import.hide()
+        inspect_menu = QMenu(self)
+        inspect_menu.addAction('运行刀版自检', self.check_dieline)
+        inspect_menu.addAction('查看 3D 成型', self.preview_3d)
+        inspect_menu.addSeparator()
+        inspect_menu.addAction('导入客户刀版', self.import_die_file)
+        self.btn_inspect_more = QToolButton()
+        self.btn_inspect_more.setText('检查与导入')
+        self.btn_inspect_more.setPopupMode(QToolButton.InstantPopup)
+        self.btn_inspect_more.setMenu(inspect_menu)
+        rb.addWidget(self.btn_inspect_more)
 
         self.check_label = QLabel(''); self.check_label.setWordWrap(True)
         rb.addWidget(self.check_label)
@@ -383,16 +441,14 @@ class PlatePage(QWidget):
         right.addWidget(right_scroll)
 
         # 三栏放进可拖动分隔栏：窄屏也不会把右栏挤出窗口
-        left_host = QWidget(); left_host.setLayout(left)
+        left_host = QWidget(self); left_host.setLayout(left); left_host.hide()
         mid_host = QWidget(); mid_host.setLayout(mid)
         right_host = QWidget(); right_host.setLayout(right)
-        splitter.addWidget(left_host)
         splitter.addWidget(mid_host)
         splitter.addWidget(right_host)
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 4)
-        splitter.setStretchFactor(2, 2)
-        splitter.setSizes([180, 620, 320])
+        splitter.setStretchFactor(0, 4)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([930, 360])
         die_layout.addWidget(splitter)
 
         self.client_workspace = ClientPage(self, compact=True)
@@ -430,8 +486,14 @@ class PlatePage(QWidget):
 
     # ── 参数化盒型 ──────────────────────────────
     def select_kind(self, kind):
+        if not kind:
+            return
         g = box(kind, 120, 80, 60)
         self.current_kind = kind
+        if hasattr(self, 'kind_combo'):
+            idx = self.kind_combo.findData(kind)
+            if idx >= 0 and self.kind_combo.currentIndex() != idx:
+                self.kind_combo.setCurrentIndex(idx)
         for k, b in self.kind_buttons.items():
             b.setChecked(k == kind)
         self._build_param_panel(g)
@@ -478,6 +540,7 @@ class PlatePage(QWidget):
             e = QLineEdit()
             val = v.get(p.key, '')
             e.setText('%.2f' % float(val) if val != '' else '')
+            e.setValidator(QDoubleValidator(float(p.lo), float(p.hi), 2, self))
             e.setToolTip('%s\n范围 %g~%g　%s' % (p.desc or p.label, p.lo, p.hi, p.group))
             e.textChanged.connect(lambda _t, kk=p.key: self._param_changed(kk))
             self.param_grid.addWidget(e, i, 1)
@@ -857,16 +920,18 @@ class PlatePage(QWidget):
         if not os.path.exists(path):
             return []
         data = appdata.read_json(path, None)
-        if data is None:
-            # 别静默当成"没有版式"：那会让用户以为存的东西全丢了
+        if not isinstance(data, list):
+            # 别静默当成"没有版式"：那会让用户以为存的东西全丢了。
             if not getattr(self, '_layout_warned', False):
                 self._layout_warned = True
+                issue = 'JSON 解析失败' if data is None else '顶层内容不是版式列表'
                 QMessageBox.warning(
                     self, '版式文件读不了',
-                    '这个文件解析失败，先没有加载它：\n%s\n\n'
-                    '文件没有被改动，建议复制一份备份后再重新保存版式。' % path)
+                    '这个文件无法加载（%s）：\n%s\n\n'
+                    '文件没有被改动，建议复制一份备份后再重新保存版式。'
+                    % (issue, path))
             return []
-        return data if isinstance(data, list) else []
+        return data
 
     def _write_layouts(self, data):
         try:
