@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import (Qt, QPointF, QRectF, QObject, QRunnable,
                              QThreadPool, QTimer, Signal)
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QDoubleValidator
 
 from core.clientdoc import ClientDoc, IMAGE_EXT, FIT_STRETCH, FIT_COVER
 from core.dieline import (box, KIND_LIST, KIND_NAMES, Dieline,
@@ -379,6 +379,7 @@ class ClientPage(QWidget):
         for key, tip in (('L', '长'), ('W', '宽'), ('H', '高')):
             e = QLineEdit()
             e.setToolTip('%s（mm，内径）' % tip)
+            e.setValidator(QDoubleValidator(1.0, 10000.0, 2, self))
             # QLineEdit 默认 sizeHint 241px，三个一排会把整栏撑到 700 多，
             # 窄窗口里左栏就被裁掉了；这里给定宽
             e.setFixedWidth(56)
@@ -1058,3 +1059,4 @@ class ClientPage(QWidget):
             win.notify(text)
         else:
             self.info.setText(text)
+

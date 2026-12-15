@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """报价页：专业印刷报价（材料库 + 色令 + 后道 + 损耗利润税）。"""
+import math
+
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QPushButton,
     QLineEdit, QComboBox, QGroupBox, QTableWidget, QTableWidgetItem,
@@ -7,7 +9,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QDoubleValidator, QIntValidator
 
 from core.materials import PAPER_SPECS, PROCESS_SPECS, SHEET_SIZES
 from core.pricing import QuoteParams, calc
@@ -84,8 +86,10 @@ class QuotePage(QWidget):
         self.ed_ton.setPlaceholderText('请填实际吨价，如 6500')
         form.addRow('纸张吨价 (元/吨)', self.ed_ton)
         self.ed_qty = QLineEdit('1000')
+        self.ed_qty.setValidator(QIntValidator(1, 2147483647, self))
         form.addRow('数量 (个)', self.ed_qty)
         self.ed_pp = QLineEdit('1')
+        self.ed_pp.setValidator(QIntValidator(1, 50000, self))
         form.addRow('每版件数', self.ed_pp)
 
         self.sides = QComboBox()
@@ -141,6 +145,12 @@ class QuotePage(QWidget):
         proc.setLayout(pv)
         inner_lay.addWidget(proc)
 
+        # 报价数字输入限定为非负数。空白仍可用于表示「未填」，由报价明细明确提示。
+        for edit in (self.ed_ton, self.ed_waste, self.ed_color_rate,
+                     self.ed_setup, self.ed_die, self.ed_profit, self.ed_tax,
+                     *self.proc_prices.values()):
+            edit.setValidator(QDoubleValidator(0.0, 1_000_000_000.0, 4, self))
+
         scroll.setWidget(inner)
         left.addWidget(scroll, 1)
 
@@ -183,6 +193,42 @@ class QuotePage(QWidget):
         except ValueError:
             return d
 
+    def _validate_inputs(self):
+        """阻止空数量、非法数字或超范围值被静默替换成默认值后继续报价。"""
+        errors = []
+        for label, edit in (('数量', self.ed_qty), ('每版件数', self.ed_pp)):
+            value = edit.text().strip()
+            try:
+                n = int(value)
+            except (TypeError, ValueError):
+                errors.append('%s必须填写正整数。' % label)
+                continue
+            if n <= 0 or n > (2147483647 if label == '数量' else 50000):
+                errors.append('%s超出允许范围。' % label)
+
+        numeric = [
+            ('纸张吨价', self.ed_ton), ('损耗率', self.ed_waste),
+            ('色令价', self.ed_color_rate), ('开机/制版费', self.ed_setup),
+            ('刀模费', self.ed_die), ('利润率', self.ed_profit), ('税率', self.ed_tax),
+        ] + [('后道单价（%s）' % PROCESS_SPECS[key].name, self.proc_prices[key])
+             for key in self.proc_prices if self.proc_checks[key].isChecked()]
+        for label, edit in numeric:
+            value = edit.text().strip()
+            if not value:
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                errors.append('%s不是有效数字。' % label)
+                continue
+            if not math.isfinite(number) or number < 0 or number > 1_000_000_000:
+                errors.append('%s必须在 0 到 1,000,000,000 之间。' % label)
+
+        if errors:
+            QMessageBox.warning(self, '报价参数需要检查', '\n'.join(errors))
+            return False
+        return True
+
     def _params(self):
         return QuoteParams(
             qty=int(self._n(self.ed_qty, 1000)),
@@ -204,6 +250,8 @@ class QuotePage(QWidget):
         )
 
     def calc(self):
+        if not self._validate_inputs():
+            return False
         self.result = calc(self._params())
         r = self.result
         self.table.setRowCount(0)
@@ -235,6 +283,7 @@ class QuotePage(QWidget):
         self.stat_sheet_note.setText('%.3f 令' % r.reams)
         self.stat_color_val.setText('%.3f' % r.color_reams)
         self.stat_color_note.setText('%d 色 × %d 面' % (self.colors.currentData() or 0, self.sides.currentData() or 0))
+        return True
 
     def pull_from_impose(self):
         """从拼版页带入：每版件数（删过盒位按有效数）、数量、放数、纸尺；制版页带入盒型提示。"""
@@ -277,7 +326,8 @@ class QuotePage(QWidget):
 
     def export_pdf(self):
         """把当前报价导出为 A4 报价单 PDF（先重算，保证与屏幕一致）。"""
-        self.calc()
+        if not self.calc():
+            return
         meta = {
             'customer': self.ed_customer.text().strip(),
             'product': self._product_desc(),
@@ -298,3 +348,4 @@ class QuotePage(QWidget):
         if QMessageBox.question(self, '导出完成', '报价单已保存：\n%s\n\n现在打开吗？' % path
                                 ) == QMessageBox.Yes:
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+

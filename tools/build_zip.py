@@ -1,35 +1,24 @@
 # -*- coding: utf-8 -*-
-"""重建交付 ZIP（仅开发用，不进交付包）。
+"""重建 Windows 交付 ZIP（仅开发用，不进交付包）。
 
-用法：python tools/build_zip.py
-把 D:/印刷制版工作台_完整包 打包成 D:/印刷制版工作台_完整包.zip，先写 .part 再替换；
-打完自检：压缩包完好、不含 PDF/SVG/AI/缓存、包内 EXE 与已部署的 EXE 哈希一致。
+用法：python tools/build_zip.py <交付目录> [--exe 程序.exe] [--output 输出.zip]
+根目录采用白名单打包；用户数据、生产稿、构建缓存不进入交付包。
 """
+import argparse
 import hashlib
 import os
-import shutil
 import sys
 import zipfile
 
-# 2026-12-14 归拢后交付点收敛成一个：D:\印刷制版工作台。
-# 原来的 D:\印刷制版工作台_完整包 / D:\PrintWorkbench 都已删除（合并进主目录），
-# 所以 ROOT / REF_EXE 必须指向它还活着的位置，否则这个脚本一跑就找不到目录。
-ROOT = 'D:/印刷制版工作台'
-OUT = 'D:/印刷制版工作台.zip'
-PART = OUT + '.part'
-TOP = '印刷制版工作台'
-REF_EXE = 'D:/印刷制版工作台/印刷制版工作台.exe'
-# 交付包根层只允许这几样。以前靠扩展名黑名单——用户往根目录扔一份 .jpg/.xlsx
-# 测试稿就会混进包，而且校验与打包共用同一份名单，漏了也不会报。改成白名单后，
-# 白名单外的东西一律不打包并在终端点名，包内再反向校验一次。
-ROOT_ALLOW_FILES = {'印刷制版工作台.exe', '启动软件.bat', '报价填写说明.txt'}
+# 交付包根层只允许程序、启动说明和源码目录；白名单外的文件会被点名但不会打包。
+ROOT_ALLOW_FILES = {'启动软件.bat', '报价填写说明.txt'}
 ROOT_ALLOW_DIRS = {'源码'}
 SKIP_EXT = ('.pyc', '.pdf', '.svg', '.ai', '.eps', '.png', '.jpg', '.jpeg',
             '.tif', '.tiff', '.psd', '.zip', '.rar', '.7z', '.log',
             '.doc', '.docx', '.xls', '.xlsx')
 SKIP_DIR = ('__pycache__', 'data', 'dist', 'build')
 #   data/  用户自己的版式与界面状态，不进交付包
-#   dist/  PyInstaller 产物，里面那个 workbench.exe 与根层交付 EXE 重复
+#   dist/  PyInstaller 产物，里面那个打包 EXE 与根层交付 EXE 重复
 #          （包内只允许一个 .exe，否则「包内 EXE 哈希」这条检查分不清该信哪个）
 #   build/ PyInstaller 中间产物（实测 workbench.pkg 有 59MB，把包从 60MB 撑到 124MB）
 
@@ -39,9 +28,33 @@ def sha(data):
 
 
 def main():
+    parser = argparse.ArgumentParser(description='安全打包印刷制版工作台交付目录')
+    parser.add_argument('root', help='交付目录根路径')
+    parser.add_argument('--exe', default='印刷制版工作台.exe', help='根目录中的程序文件名')
+    parser.add_argument('--output', help='ZIP 输出路径；默认写在交付目录旁')
+    args = parser.parse_args()
+    root = os.path.abspath(args.root)
+    if os.path.basename(args.exe) != args.exe:
+        print('[FAIL] --exe 只能填写交付目录根层的文件名')
+        return 1
+    ref_exe = os.path.join(root, args.exe)
+    if not os.path.isdir(root):
+        print('[FAIL] 交付目录不存在：%s' % root)
+        return 1
+    if not os.path.isfile(ref_exe):
+        print('[FAIL] 找不到程序文件：%s' % ref_exe)
+        return 1
+    out = os.path.abspath(args.output or (root.rstrip('/\\') + '.zip'))
+    if out == os.path.abspath(ref_exe):
+        print('[FAIL] ZIP 输出路径不能覆盖程序文件')
+        return 1
+    part = out + '.part'
+    top = os.path.basename(root.rstrip('/\\')) or 'print-workbench'
+    allowed_files = set(ROOT_ALLOW_FILES) | {args.exe}
+
     files, dropped = [], []
-    for d, ds, fs in os.walk(ROOT):
-        at_root = os.path.abspath(d) == os.path.abspath(ROOT)
+    for d, ds, fs in os.walk(root):
+        at_root = os.path.abspath(d) == root
         keep = []
         for x in sorted(ds):
             if x in SKIP_DIR:
@@ -53,23 +66,24 @@ def main():
         ds[:] = keep
         for f in sorted(fs):
             if at_root:
-                if f not in ROOT_ALLOW_FILES:
+                if f not in allowed_files:
                     dropped.append(f)
                     continue
             elif f.lower().endswith(SKIP_EXT):
                 continue
             p = os.path.join(d, f)
-            files.append((p, TOP + '/' + os.path.relpath(p, ROOT).replace(os.sep, '/')))
+            files.append((p, top + '/' + os.path.relpath(p, root).replace(os.sep, '/')))
 
-    if os.path.exists(PART):
-        os.remove(PART)
-    with zipfile.ZipFile(PART, 'w', zipfile.ZIP_DEFLATED) as z:
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    if os.path.exists(part):
+        os.remove(part)
+    with zipfile.ZipFile(part, 'w', zipfile.ZIP_DEFLATED) as z:
         for p, arc in files:
             z.write(p, arc)
 
-    with open(REF_EXE, 'rb') as f:
+    with open(ref_exe, 'rb') as f:
         ref = sha(f.read())
-    with zipfile.ZipFile(PART) as z:
+    with zipfile.ZipFile(part) as z:
         bad = z.testzip()
         names = z.namelist()
         low = [n.lower() for n in names]
@@ -79,7 +93,7 @@ def main():
         cache = sum('__pycache__' in n for n in names)
         userdata = sum('/data/' in n for n in names)
         # 包内根层反向校验：只允许白名单，防的是「打包逻辑被改坏」这一类回归
-        allowed = ROOT_ALLOW_FILES | ROOT_ALLOW_DIRS
+        allowed = allowed_files | ROOT_ALLOW_DIRS
         root_entries = {n.split('/')[1] for n in names
                         if len(n.split('/')) == 2 and n.split('/')[1]}
         stray = sorted(root_entries - allowed)
@@ -100,12 +114,12 @@ def main():
     if not ok:
         problems.append('包内 EXE 数量或哈希与已部署的不一致')
     if problems:
-        os.remove(PART)
+        os.remove(part)
         print('[FAIL]', '; '.join(problems))
         return 1
 
-    os.replace(PART, OUT)
-    print('[PASS] %s' % OUT)
+    os.replace(part, out)
+    print('[PASS] %s' % out)
     print('  条目 %d（源码 %d）；PDF/SVG/AI/pyc/缓存 = %s / %d；包内 EXE 哈希 %s… 与部署一致' % (
         len(names), src_n, [counts[k] for k in ('.pdf', '.svg', '.ai', '.pyc')], cache, ref[:16]))
     if dropped:
@@ -116,3 +130,4 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
+

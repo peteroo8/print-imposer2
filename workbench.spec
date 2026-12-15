@@ -1,15 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""打包配置。
+"""Windows 单文件打包配置。
 
-pypdfium2（客户稿图案渲染）装在项目外的一个扩展目录里（D:/工作台/pyextra），
-不放在 Python 的 site-packages：一是用户要求文件都放 D 盘，二是那台机器的
-site-packages 里残留过一个缺 internal 子模块的半截 pypdfium2，会让 import 命中坏包。
-这里显式把扩展目录加进 pathex，并把它的二进制（PDFium 内核 dll）一起收进来。
+默认从当前 Python 环境收集依赖。若 PDFium 安装在额外目录，可通过
+PRINTWB_EXTRA 指定该目录，避免依赖开发者本机的固定盘符路径。
 """
 import os
 import sys
 
-EXTRA = os.environ.get('PRINTWB_EXTRA') or r'D:/工作台/pyextra'
+EXTRA = (os.environ.get('PRINTWB_EXTRA') or '').strip()
 if os.path.isdir(EXTRA) and EXTRA not in sys.path:
     sys.path.insert(0, EXTRA)
 
@@ -35,7 +33,7 @@ except Exception:
 
 a = Analysis(
     ['main.py'],
-    pathex=[EXTRA] if os.path.isdir(EXTRA) else [],
+    pathex=[EXTRA] if EXTRA and os.path.isdir(EXTRA) else [],
     binaries=bins,
     datas=[],
     hiddenimports=hidden,
@@ -54,7 +52,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='workbench',
+    name='印刷制版工作台',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -68,3 +66,4 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
 )
+

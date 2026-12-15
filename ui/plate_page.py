@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QInputDialog, QSplitter, QSizePolicy, QTabWidget,
 )
 from PySide6.QtCore import Qt, QSize, Signal, QTimer
+from PySide6.QtGui import QDoubleValidator
 
 from core.dieline import Seg, Dieline, LINE_CUT, LINE_CREASE, LINE_GLUE, KIND_NAMES, KIND_LIST, box
 from core import kindmeta
@@ -478,6 +479,7 @@ class PlatePage(QWidget):
             e = QLineEdit()
             val = v.get(p.key, '')
             e.setText('%.2f' % float(val) if val != '' else '')
+            e.setValidator(QDoubleValidator(float(p.lo), float(p.hi), 2, self))
             e.setToolTip('%s\n范围 %g~%g　%s' % (p.desc or p.label, p.lo, p.hi, p.group))
             e.textChanged.connect(lambda _t, kk=p.key: self._param_changed(kk))
             self.param_grid.addWidget(e, i, 1)
@@ -857,16 +859,18 @@ class PlatePage(QWidget):
         if not os.path.exists(path):
             return []
         data = appdata.read_json(path, None)
-        if data is None:
-            # 别静默当成"没有版式"：那会让用户以为存的东西全丢了
+        if not isinstance(data, list):
+            # 别静默当成"没有版式"：那会让用户以为存的东西全丢了。
             if not getattr(self, '_layout_warned', False):
                 self._layout_warned = True
+                issue = 'JSON 解析失败' if data is None else '顶层内容不是版式列表'
                 QMessageBox.warning(
                     self, '版式文件读不了',
-                    '这个文件解析失败，先没有加载它：\n%s\n\n'
-                    '文件没有被改动，建议复制一份备份后再重新保存版式。' % path)
+                    '这个文件无法加载（%s）：\n%s\n\n'
+                    '文件没有被改动，建议复制一份备份后再重新保存版式。'
+                    % (issue, path))
             return []
-        return data if isinstance(data, list) else []
+        return data
 
     def _write_layouts(self, data):
         try:
@@ -1177,3 +1181,4 @@ class PlatePage(QWidget):
             self._export_failed(ex)
             return
         QMessageBox.information(self, '完成', '已导出 SVG：\n' + path)
+

@@ -43,7 +43,7 @@ PAGE_TITLES = {k: t for k, t, _i, _h in PAGES}
 PAGE_HINTS = {k: h for k, _t, _i, h in PAGES}
 
 NAV_WIDE, NAV_NARROW = 208, 60
-VERSION = 'v1.0'
+VERSION = 'v2.0'
 
 
 class NavItem(QPushButton):
@@ -411,3 +411,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+

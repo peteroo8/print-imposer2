@@ -1,0 +1,18 @@
+# Python and packaging output
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.exe
+*.part
+
+# Runtime user data must never be committed.
+data/*.json*
+data/*.tmp
+
+# Generated production files
+outputs/
+exports/
+

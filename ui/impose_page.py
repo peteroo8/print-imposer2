@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QFrame, QSizePolicy,
 )
 from PySide6.QtCore import Qt, QSize
+from PySide6.QtGui import QDoubleValidator, QIntValidator
 
 from core.dieline import Dieline, Seg, LINE_CUT
 from core.impose import layout, recommend, PAPERS, PRESSES, paper_fits_press, sheets_needed, preflight, nested_layout, printable_rect
@@ -84,6 +85,9 @@ class ImposePage(QWidget):
                               '系统仍按下方机台边距和叼口计算可印刷区')
         self.ed_ph.setToolTip('特殊纸张直接填实际采购纸的外形尺寸；留空则使用标准纸张。\n'
                               '系统仍按下方机台边距和叼口计算可印刷区')
+        for e in (self.ed_prod_w, self.ed_prod_h, self.ed_pw, self.ed_ph):
+            e.setValidator(QDoubleValidator(0.1, 10000.0, 2, self))
+        self.ed_qty.setValidator(QIntValidator(1, 2147483647, self))
         qform.addRow('特殊纸宽 (mm)', self.ed_pw)
         qform.addRow('特殊纸高 (mm)', self.ed_ph)
         for e in (self.ed_pw, self.ed_ph):
@@ -170,6 +174,9 @@ class ImposePage(QWidget):
         self.ed_margin = QLineEdit('8')
         self.ed_gripper = QLineEdit('12')
         self.ed_waste = QLineEdit('3')
+        for e in (self.ed_bleed, self.ed_gutter, self.ed_margin, self.ed_gripper):
+            e.setValidator(QDoubleValidator(0.0, 10000.0, 3, self))
+        self.ed_waste.setValidator(QDoubleValidator(0.0, 1000.0, 3, self))
         self.cb_gripper = QComboBox()
         for text, _v in GRIPPER_EDGE_ITEMS:
             self.cb_gripper.addItem(text)
@@ -192,6 +199,8 @@ class ImposePage(QWidget):
         form2 = QFormLayout()
         self.ed_cols = QLineEdit('')
         self.ed_rows = QLineEdit('')
+        self.ed_cols.setValidator(QIntValidator(1, 500, self))
+        self.ed_rows.setValidator(QIntValidator(1, 500, self))
         self.ed_cols.setPlaceholderText('自动')
         self.ed_rows.setPlaceholderText('自动')
         self.chk_rot = QCheckBox('整体旋转 90°')
@@ -1015,7 +1024,12 @@ class ImposePage(QWidget):
 
 
 def num_qty(e):
+    text = e.text().strip()
+    if not text:
+        return 0
     try:
-        return float(e.text())
+        value = int(text)
     except ValueError:
-        return 1000
+        return 0
+    return value if value > 0 else 0
+
