@@ -9,6 +9,7 @@ from PySide6.QtGui import QDoubleValidator, QIntValidator
 
 from core.dieline import KIND_LIST, KIND_NAMES
 from ui import theme
+from ui.drop_target import ArtworkDropTarget
 
 
 class ProjectPage(QWidget):
@@ -110,20 +111,8 @@ class ProjectPage(QWidget):
         design_lay.addWidget(self.btn_design)
 
         artwork, artwork_lay = self._card('02  客户稿检查', '打开 PDF、AI 或图片，识别刀线并查看彩稿与 3D 折叠效果。')
-        drop_hint = QFrame()
-        drop_hint.setObjectName('ArtworkDropHint')
-        drop_hint.setAttribute(Qt.WA_StyledBackground, True)
-        drop_hint.setMinimumHeight(62)
-        drop_lay = QVBoxLayout(drop_hint)
-        drop_lay.setContentsMargins(12, 7, 12, 7)
-        drop_lay.setSpacing(2)
-        drop_title = QLabel('把客户稿拖到软件窗口')
-        drop_title.setObjectName('ArtworkDropTitle')
-        drop_format = QLabel('PDF  ·  AI  ·  PNG  ·  JPG  ·  TIFF')
-        drop_format.setObjectName('ArtworkDropFormat')
-        drop_lay.addWidget(drop_title, 0, Qt.AlignCenter)
-        drop_lay.addWidget(drop_format, 0, Qt.AlignCenter)
-        artwork_lay.addWidget(drop_hint)
+        self.artwork_drop = ArtworkDropTarget()
+        artwork_lay.addWidget(self.artwork_drop)
         self.btn_client = QPushButton('打开客户稿')
         self.btn_client.setProperty('Primary', True)
         self.btn_client.clicked.connect(self.client_requested.emit)

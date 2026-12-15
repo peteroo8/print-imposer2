@@ -16,6 +16,7 @@ from ui.plate_page import PlatePage
 from ui.impose_page import ImposePage
 from ui.quote_page import QuotePage
 from ui.project_page import ProjectPage
+from ui.drop_target import ArtworkDropTarget
 from core import appdata
 from core.dieline import KIND_LIST, KIND_NAMES
 
@@ -28,7 +29,7 @@ PAGES = (
 )
 PAGE_TITLES = {k: t for k, t, _i, _h in PAGES}
 PAGE_HINTS = {k: h for k, _t, _i, h in PAGES}
-VERSION = 'v3.1'
+VERSION = 'v3.2'
 CUSTOM_ARTWORK_EXTENSIONS = {'.pdf', '.ai', '.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff'}
 
 
@@ -81,6 +82,7 @@ class Workbench(QMainWindow):
         self.home.design_requested.connect(self._start_design)
         self.home.impose_requested.connect(self._start_impose)
         self.home.client_requested.connect(self._open_client)
+        self.home.artwork_drop.paths_dropped.connect(self._open_dropped_artwork)
         self.page_map = {
             'home': self.home,
             'plate': self.plate,
@@ -103,7 +105,7 @@ class Workbench(QMainWindow):
         overlay_layout.setAlignment(Qt.AlignCenter)
         overlay_title = QLabel('松开鼠标，导入客户稿')
         overlay_title.setObjectName('FileDropTitle')
-        overlay_subtitle = QLabel('支持 PDF · AI · PNG · JPG · TIFF')
+        overlay_subtitle = QLabel('支持 PDF · AI · PNG · JPG · BMP · TIFF')
         overlay_subtitle.setObjectName('FileDropSubtitle')
         overlay_layout.addWidget(overlay_title, 0, Qt.AlignCenter)
         overlay_layout.addWidget(overlay_subtitle, 0, Qt.AlignCenter)
@@ -212,6 +214,8 @@ class Workbench(QMainWindow):
 
     def eventFilter(self, watched, event):
         # 主窗口接受文件拖放；过滤器让拖动经过工具栏和页面子控件时也能显示提示。
+        if isinstance(watched, ArtworkDropTarget):
+            return False
         if event.type() == QEvent.DragEnter:
             if self._artwork_paths(event.mimeData()):
                 self.drop_overlay.setGeometry(self.centralWidget().rect())
