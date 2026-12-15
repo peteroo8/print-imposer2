@@ -29,7 +29,7 @@ PAGES = (
 )
 PAGE_TITLES = {k: t for k, t, _i, _h in PAGES}
 PAGE_HINTS = {k: h for k, _t, _i, h in PAGES}
-VERSION = 'v3.4'
+VERSION = 'v3.5'
 CUSTOM_ARTWORK_EXTENSIONS = {'.pdf', '.ai', '.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff'}
 
 
@@ -335,6 +335,8 @@ class Workbench(QMainWindow):
             elif self.plate.work_tabs.currentWidget() is self.client:
                 self.plate.work_tabs.setCurrentIndex(0)
         self.stack.setCurrentWidget(self.page_map[key])
+        # 其他工作页各有滚动区，报价页则需要给十行输入和操作栏留出整页高度。
+        self.stack.setMinimumHeight(self.quote.minimumHeight() if key == 'quote' else 0)
         getattr(self, 'nav_' + display_key).setChecked(True)
         for nav_key, _title, icon_name, _hint in PAGES:
             color = '#8ee0d1' if nav_key == display_key else '#a9bac7'
