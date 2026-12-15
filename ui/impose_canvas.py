@@ -20,7 +20,7 @@ from PySide6.QtGui import QPainter, QPen, QColor, QBrush, QFont, QPainterPath, Q
 
 from ui.canvas import (InteractiveCanvas, COLORS, SEL_COLOR, GUIDE_COLOR, RULER)
 from core.dieline import LINE_CUT, LINE_CREASE, LINE_GLUE
-from core.impose import placed_segments, printable_rect, overlap_pairs
+from core.impose import placed_segments, printable_rect, overlap_pairs, segment_collision_pairs
 
 
 def _sheet_rect(c, x0, y0, x1, y1):
@@ -161,12 +161,18 @@ class ImposeCanvas(InteractiveCanvas):
             self.on_change()
 
     def _blocked_by_neighbours(self, idxs):
-        """这些盒位此刻压住了谁：返回被压的盒位下标（组内互压不算）。插拼行按设计咬合，不拦。"""
-        if not self.result or self.result.params.get('nest'):
+        """这些盒位此刻压住了谁：返回被压的盒位下标（组内互压不算）。"""
+        if not self.result:
             return []
         want = set(idxs)
         out = []
-        for i, j in overlap_pairs(self.result, only=idxs):
+        if self.result.params.get('nest'):
+            pairs = segment_collision_pairs(
+                self.result, self.segments, getattr(self, '_origin', (0.0, 0.0)),
+                clearance=self.result.params.get('gutter', 0.0), only=idxs)
+        else:
+            pairs = overlap_pairs(self.result, only=idxs)
+        for i, j in pairs:
             if i in want and j in want:
                 continue                     # 整组一起拖，组内重叠是用户自己的事
             out.append(j if i in want else i)
@@ -356,10 +362,11 @@ class ImposeCanvas(InteractiveCanvas):
                               prm.get('gripper_edge', 'bottom'))
 
     @staticmethod
-    def _rect_free(x, y, w, h, taken, bounds):
-        """(x,y,w,h) 是否既在可印刷区内、又不压到别的盒位（相贴不算压）。"""
+    def _rect_free(x, y, w, h, taken, bounds, check_bounds=True):
+        """(x,y,w,h) 是否不压别的盒位；check_bounds 为真时还必须在可印刷区内。"""
         bx0, by0, bx1, by1 = bounds
-        if x < bx0 - 1e-6 or y < by0 - 1e-6 or x + w > bx1 + 1e-6 or y + h > by1 + 1e-6:
+        if check_bounds and (x < bx0 - 1e-6 or y < by0 - 1e-6 or
+                             x + w > bx1 + 1e-6 or y + h > by1 + 1e-6):
             return False
         for qx, qy, qw, qh in taken:
             if x < qx + qw - ROT_GAP and qx < x + w - ROT_GAP and \
@@ -406,8 +413,9 @@ class ImposeCanvas(InteractiveCanvas):
         """选中盒位绕各自中心旋转 90°：step=+1 顺时针，-1 逆时针。
 
         四档连续转（0→90→180→270→0）。转后格子宽高互换、中心不动；
-        avoid=True 时若新格子压到邻位或出了可印刷区，就就近挪到空位并提示，
-        实在放不下则一个都不转（整体回滚）并提示——绝不允许悄悄叠在一起。
+        avoid=True 时若新格子压到邻位或出了可印刷区，就就近挪到空位并提示；
+       已在可印刷区外的盒位只检查邻位碰撞，原地旋转不再被边界拦住；
+       实在放不下则一个都不转（整体回滚）并提示——绝不允许悄悄叠在一起。
         """
         if not self.result:
             return 0
@@ -428,7 +436,11 @@ class ImposeCanvas(InteractiveCanvas):
             cx, cy = p.rx + p.w / 2, p.ry + p.h / 2
             x, y = cx - nw / 2, cy - nh / 2      # 原地转：中心不动
             # 插拼版式相邻行本来就咬合，格位矩形必然重叠；这种版不做避让，原地转后由用户核对
-            if avoid and not nest and not self._rect_free(x, y, nw, nh, taken, bounds):
+            bx0, by0, bx1, by1 = bounds
+            already_outside = (p.rx < bx0 - 1e-6 or p.ry < by0 - 1e-6 or
+                               p.rx + p.w > bx1 + 1e-6 or p.ry + p.h > by1 + 1e-6)
+            if avoid and not nest and not self._rect_free(
+                    x, y, nw, nh, taken, bounds, check_bounds=not already_outside):
                 slot = self._free_slot(nw, nh, x, y, taken, bounds)
                 if slot is None:
                     self._toast('旋转放不下：%d 号盒位转成 %gx%gmm 后四周没有空位，已保持原样'

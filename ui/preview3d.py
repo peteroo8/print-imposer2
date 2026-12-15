@@ -1,6 +1,17 @@
 # -*- coding: utf-8 -*-
 """制版 3D 成型预览：纯 QPainter 软件投影，无 OpenGL 依赖。
 
+画的是什么
+----------
+**白盒 + 刀线**，有彩稿时再按面贴上彩稿。盒子按刀版折起来，面上画刀版的线：
+裁切实线、压痕虚线、糊口点线。
+
+贴图为什么以前会错、现在不会：贴图要求「彩稿的展开图」和「这个盒型的展开图」
+是同一套排法，以前是拿整页稿硬压进刀版范围，每个面都取到别人的图。现在图案按
+识别盒型时的对齐关系（外框对外框）先落进刀版坐标，面与图的对应再由折叠几何
+（`_plane_map`）保证——面板在展开图上的位置映射到折好的三维位置，图案跟着同一
+套坐标走，所以每个面取到的永远是它自己那一块。矢量线同理，永远不会错位。
+
 两条路子
 --------
 1. **真折叠**（首选）：拿当前盒型的刀版，沿压痕把面板折 90°——盒体、盖子、侧翼都来自
@@ -18,14 +29,31 @@
 import math
 
 from PySide6.QtCore import Qt, QPointF, QTimer, QRectF
-from PySide6.QtGui import (QBrush, QColor, QPainter, QPen, QPolygonF, QRadialGradient,
-                           QImage, QPainterPath, QTransform)
+from PySide6.QtGui import (QBrush, QColor, QImage, QPainter, QPainterPath, QPen,
+                           QPolygonF, QRadialGradient, QFont, QTransform)
 from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel, QPushButton,
                                QSlider, QVBoxLayout, QWidget)
 
 from core import fold3d
 from core.dieline import box as build_dieline
-from core.triangulate import triangulate
+from core.dieline import Seg
+from core.consts import LINE_CREASE
+
+
+def _fold_segments(g):
+    """喂给折叠器的线段：盘类盒型额外补上角部肩线。
+
+    盘类展开图（_tray_panel）的侧壁是一条连通的纸带：壁高 + 两端各一块 45° 三角。
+    三角与侧壁在轮廓上连续、中间没有压痕，所以折叠器把整条当一块刚性面折起，
+    两端三角直接竖到盒外（托盘 200×140×80 折成 200×260.8×80），主体尺寸对不上，
+    只能退回近似体。实物是靠 45° 线把三角折进去的，可展开图上这里确实不该有折痕，
+    于是补这条线的责任落到 3D 侧：只在内存里的线段副本上加，导出刀版一个字节不改。
+    """
+    sh = getattr(g, 'shoulders', None)
+    if not sh:
+        return g.segments
+    return list(g.segments) + [Seg(x1, y1, x2, y2, LINE_CREASE)
+                               for x1, y1, x2, y2 in sh]
 
 # 面片标签 → 基准色（浅色主题，纸张色系）
 TAG_COLORS = {
@@ -35,6 +63,7 @@ TAG_COLORS = {
     'inner': (223, 216, 202),
 }
 LIGHT = (-0.38, -0.52, 0.76)      # 光方向（未归一化，使用时归一）
+LEGEND = (('cut', '裁切'), ('crease', '压痕'), ('glue', '糊口'))
 
 _CACHE = {}                       # (kind, L, W, H) → 模型 dict
 
@@ -155,8 +184,20 @@ def _approx_faces(kind, L, W, H):
         f = _cuboid(0, 0, 0, L, W, H, 'body', drop=('right',))
         f += _cuboid(L * 0.55, 1.5, 1.5, L * 0.95, W - 3, H - 3, 'lid')
         return f
-    if kind in ('tray', 'openbox', 'insert'):   # 无盖浅盒
+    if kind in ('tray', 'openbox'):              # 无盖浅盒
         return _cuboid(0, 0, 0, L, W, H, 'body', drop=('top',))
+    if kind == 'insert':                        # 内托插卡：两片十字插接（装配后的样子）
+        ih = max(3.0, H * 0.5)
+        t = 1.5
+        f = [([(0.0, W / 2 - t, 0.0), (L, W / 2 - t, 0.0), (L, W / 2 - t, ih), (0.0, W / 2 - t, ih)],
+              'body'),
+             ([(0.0, W / 2 + t, 0.0), (L, W / 2 + t, 0.0), (L, W / 2 + t, ih), (0.0, W / 2 + t, ih)],
+              'body'),
+             ([(L / 2 - t, 0.0, 0.0), (L / 2 - t, W, 0.0), (L / 2 - t, W, ih), (L / 2 - t, 0.0, ih)],
+              'body'),
+             ([(L / 2 + t, 0.0, 0.0), (L / 2 + t, W, 0.0), (L / 2 + t, W, ih), (L / 2 + t, 0.0, ih)],
+              'body')]
+        return f
     if kind == 'display':                       # 展示盒：无顶 + 前壁半高
         f = _cuboid(0, 0, 0, L, W, H, 'body', drop=('top', 'front'))
         f += _cuboid(0, 0, 0, L, W * 0.98, H * 0.45, 'lid', drop=('top', 'back', 'left', 'right'))
@@ -247,18 +288,95 @@ def _poly_area(pts):
     return abs(_dot(s, n)) / 2.0
 
 
-def _poly_area2(pts):
-    """多边形的有向面积（正负即绕行方向），用来判断贴图要不要镜像。"""
-    s = 0.0
-    n = len(pts)
-    for k in range(n):
-        x1, y1 = pts[k]
-        x2, y2 = pts[(k + 1) % n]
-        s += x1 * y2 - x2 * y1
-    return s * 0.5
+def _plane_map(poly2d, poly3d):
+    """面板在展开图上的顶点 → 折起来后的三维顶点，求「展开图坐标 → 三维坐标」的映射。
+
+    折叠是刚体变换，所以这个映射就是仿射的，取三对不共线的顶点就能定死。返回
+    f(x, y) → (X, Y, Z)；顶点对不上或全共线时返回 None。
+    """
+    n = min(len(poly2d), len(poly3d))
+    if n < 3:
+        return None
+    u0 = poly2d[0]
+    for j in range(1, n - 1):
+        for k in range(j + 1, n):
+            d1 = (poly2d[j][0] - u0[0], poly2d[j][1] - u0[1])
+            d2 = (poly2d[k][0] - u0[0], poly2d[k][1] - u0[1])
+            det = d1[0] * d2[1] - d1[1] * d2[0]
+            if abs(det) < 1e-6:
+                continue
+            p0, p1, p2 = poly3d[0], poly3d[j], poly3d[k]
+
+            def f(x, y, u0=u0, d1=d1, d2=d2, det=det, p0=p0, p1=p1, p2=p2):
+                dx, dy = x - u0[0], y - u0[1]
+                s1 = (dx * d2[1] - dy * d2[0]) / det
+                s2 = (d1[0] * dy - d1[1] * dx) / det
+                return (p0[0] + s1 * (p1[0] - p0[0]) + s2 * (p2[0] - p0[0]),
+                        p0[1] + s1 * (p1[1] - p0[1]) + s2 * (p2[1] - p0[1]),
+                        p0[2] + s1 * (p1[2] - p0[2]) + s2 * (p2[2] - p0[2]))
+            return f
+    return None
 
 
-def _glued_flags(faces):
+def _flip_faces(faces):
+    """整只盒子绕 x 轴翻 180°（刚体旋转，法向朝外不变）。faces 是点列表的列表。"""
+    return [[(x, -y, -z) for x, y, z in f] for f in faces]
+
+
+def _upside_down(panels):
+    """折好的盒子是不是倒着立：刀版里「页面朝上」变成了三维朝下。
+
+    刀版按「页面朝上 = 盒子朝上」画（盖在页面上方，底在下方），彩稿也是按这个
+    画的——墙面上的字正向、盖板上的字倒着。折叠算法挑底面只看「折完最紧凑」，
+    锁底盒这类没有整块底的盒型就会被拿盖板当底，整只盒子倒立，贴上去的图案
+    跟着倒。这里按墙面面积比一下朝向，倒着就整只翻过来。
+    """
+    if panels is None or not len(panels):
+        return False
+    cached = getattr(panels, '_flip', None)
+    if cached is not None:
+        return cached
+    faces, _lines, order = fold3d.fold(panels, 90.0, with_index=True)
+    total = sum(panels.area) or 1.0
+    up = down = 0.0
+    for k, f in enumerate(faces):
+        pid = order[k]
+        if abs(_face_normal(f)[2]) > 0.5:        # 顶面 / 底面没有「上下」可言
+            continue
+        # 小面（角翼、防尘翼、锁舌）不参与投票：它们折起来朝哪边都可能，数量又多，
+        # 面积加起来却不大，一旦让它们说话就会把整只盒子判翻。托盘补角部肩线后
+        # 四个角翼成了独立竖面（各占 4.6%），曾因此把开口朝上的托盘判成倒立、
+        # 渲染成一只封口的盒子——尺寸全对，形状全错。
+        if panels.area[pid] < 0.08 * total:
+            continue
+        m = _plane_map(panels.polys[pid], f)
+        if m is None:
+            continue
+        cx, cy = panels.centroid[pid]
+        dz = m(cx, cy - 10.0)[2] - m(cx, cy)[2]  # 页面朝上走 10mm，三维往哪走
+        if dz > 0.5:
+            up += panels.area[pid]
+        elif dz < -0.5:
+            down += panels.area[pid]
+    panels._flip = down > up
+    return panels._flip
+
+
+def _affine(src, dst):
+    """三对点定一个仿射：src[i] → dst[i]。返回 QTransform（图像像素 → 屏幕）。"""
+    (ax0, ay0), (ax1, ay1), (ax2, ay2) = src
+    (bx0, by0), (bx1, by1), (bx2, by2) = dst
+    det = (ax1 - ax0) * (ay2 - ay0) - (ax2 - ax0) * (ay1 - ay0)
+    if abs(det) < 1e-9:
+        return None
+    a = ((bx1 - bx0) * (ay2 - ay0) - (bx2 - bx0) * (ay1 - ay0)) / det
+    b = ((bx2 - bx0) * (ax1 - ax0) - (bx1 - bx0) * (ax2 - ax0)) / det
+    c = ((by1 - by0) * (ay2 - ay0) - (by2 - by0) * (ay1 - ay0)) / det
+    d = ((by2 - by0) * (ax1 - ax0) - (by1 - by0) * (ax2 - ax0)) / det
+    return QTransform(a, c, b, d, bx0 - a * ax0 - b * ay0, by0 - c * ax0 - d * ay0)
+
+
+def _glued_flags(faces, with_hosts=False):
     """标出「整块贴在另一块面板上」的小板（糊口板、粘合的侧翼）。
 
     真实纸盒里糊口板是粘在相邻墙板内表面上的，从外面看不到。零厚度模型里它和
@@ -284,6 +402,7 @@ def _glued_flags(faces):
                       sum(p[2] for p in pts) / len(pts))))
 
     flags = [False] * len(faces)
+    hosts = [None] * len(faces)
     for i, (ni, di, ai, ci) in enumerate(info):
         for j, (nj, dj, aj, cj) in enumerate(info):
             if i == j or aj <= ai * 1.02:
@@ -292,8 +411,9 @@ def _glued_flags(faces):
                 continue
             if _inside_2d(ci, faces[j][0], nj):
                 flags[i] = True
+                hosts[i] = j
                 break
-    return flags
+    return (flags, hosts) if with_hosts else flags
 
 
 def build_model(kind, L, W, H):
@@ -311,25 +431,74 @@ def build_model(kind, L, W, H):
              'parts': 1, 'why': '', 'dropped': 0}
     try:
         g = build_dieline(kind, L, W, H)
-        panels = fold3d.build_panels(g.segments)
-        if len(panels) < 4:
+        segments = _fold_segments(g)
+        panels = fold3d.build_panels(segments)
+        # 告诉折叠算法盒高是多少：体积同样紧凑的几种折法里，优先选「立着」的那个
+        panels.stand = float(H)
+        if getattr(g, 'flat_part', False):
+            # 平面插接件（内托十字隔片）：一条压痕都没有，按盒子折只会得到几块平板。
+            # 它真正的立体形态要靠插接装配，见 _approx_faces。
+            model['why'] = ('平面件：两片开槽卡纸十字插接，本身没有压痕，'
+                            '3D 按装配后的样子显示')
+        elif getattr(g, 'curved', False):
+            # 有弧形压痕（枕头盒这类靠捏合成型的）：弧线离散成多段后各段轴向不同，
+            # 折叠算法绕同一符号旋转会折成自相矛盾的碎壳。与其画错，不如说清能力边界，
+            # 交给 _approx_faces 的鼓形近似体。
+            # 这一支必须排在「面板太少」前面：薯条盒只有 3 块面板，但真正折不起来
+            # 的原因是它要卷合，说成「面板太少」等于把原因说错。
+            model['why'] = (getattr(g, 'curved_why', '')
+                            or '有弧形压痕，靠捏合成型，刚性折叠表达不出弧度')
+        elif len(panels) < 4:
             model['why'] = '刀版只切出 %d 块面板' % len(panels)
         else:
             comps = fold3d.components(panels)
             total = sum(panels.area) or 1.0
             kept = sum(panels.area[i] for grp in comps for i in grp)
             faces, _hinges, order = fold3d.fold(panels, 90.0, with_index=True)
+            flip = _upside_down(panels)
+            if flip:
+                faces = _flip_faces(faces)
             picked = [(list(f), 'body') for f in faces]
             # 多件纸盒（抽屉盒 = 盒身 + 抽屉）逐件判：
             #   主体 —— 必须有一件的包围盒等于整盒尺寸；
             #   配件 —— 其余件只要装得下就行（抽屉比盒身小是正常的），
             #            拿合起来的包围盒去比会永远不合格（宽出一截）。
-            dims = sorted((L, W, H))
+            # 盘类盒型的「盒高」未必是参数 H：展示架（shelf）前壁特意降到 0.6H，
+            # 折对了高度就是壁高，拿 H 去判会永远判「对不上」，白吃一个近似体。
+            # 只在壁高确实低于 H 时才改判据，托盘/开口盒（wall_h 默认=H）不受影响。
+            h_ref = float(H)
+            try:
+                wh_p = float((g.params or {}).get('wall_h') or 0.0)
+            except (TypeError, ValueError):
+                wh_p = 0.0
+            if 2.0 <= wh_p < float(H) - 1e-6:
+                h_ref = wh_p
+            # 对折盒（汉堡盒）的合盖高度 = 下盒高 base_h，盖只降下来罩住、不叠高。
+            # 不认这个参数的话，折对了 40 也会被拿 80 去比、被判"对不上"退回近似体。
+            if h_ref == float(H):
+                try:
+                    bh_p = float((g.params or {}).get('base_h') or 0.0)
+                except (TypeError, ValueError):
+                    bh_p = 0.0
+                if 2.0 <= bh_p < float(H) - 1e-6:
+                    h_ref = bh_p
+            # 包面纸（书型盒糊面）：成品是薄片不是方盒，判据换成「封面两维对 + 够薄」。
+            if getattr(g, 'wrap_sheet', False):
+                h_ref = None
+            dims = sorted((L, W, h_ref)) if h_ref else []
             boxes = []
             for grp in comps:
                 gset = set(grp)
                 boxes.append(_bbox_of([p for k, p in enumerate(picked) if order[k] in gset]))
-            has_main = any(_fold_matches(bb, L, W, H) for bb in boxes)
+            if h_ref is None:
+                def _is_wrap(bb):
+                    big2 = sorted(bb, reverse=True)[:2]
+                    return (abs(big2[0] - max(L, W)) <= max(3.0, 0.03 * max(L, W)) and
+                            abs(big2[1] - min(L, W)) <= max(3.0, 0.03 * min(L, W)) and
+                            min(bb) <= max(5.0, 0.25 * min(L, W)))
+                has_main = any(_is_wrap(bb) for bb in boxes)
+            else:
+                has_main = any(_fold_matches(bb, L, W, h_ref) for bb in boxes)
             # 平面件（某一维≈0）折不出立体：杯托那种是「底板 + 十字隔片」靠插接成型，
             # 压痕只有底板与隔片之间那条，硬折出来是一块平板加一片立起来的纸。
             flat = [bb for bb in boxes if min(bb) < 5.0]
@@ -339,17 +508,35 @@ def build_model(kind, L, W, H):
             if kept / total < 0.90:
                 model['why'] = '有 %.0f%% 的纸面归不到任何纸件' % (100 * (1 - kept / total))
             elif flat:
+                # 先判平面件：杯托这类也是多件（底板 + 十字隔片），但它真正折不起来
+                # 的原因是「有一件是平的」，把原因说成「多件套盒」会误导。
                 model['why'] = ('有一件展开是平面（厚 %.0f mm），这类盒型要靠插接成型'
                                 % min(flat[0]))
+            elif len(comps) > 1:
+                # 多件套盒（天地盖 = 底盘 + 盖盘、抽屉 = 套筒 + 内盘）在展开图上本来就是
+                # 并排的两张纸：真折出来只能得到「两个件各自立起、相隔几百毫米」，
+                # 那不是成品，是图纸。用户要看的是扣在一起/插进去的成品，
+                # 所以多件一律走结构近似，装配关系留给制版图核对。
+                model['why'] = ('刀版切出 %d 件（套盒 / 天地盖），3D 按装配后的结构近似显示'
+                                % len(comps))
             elif not has_main:
                 model['why'] = '折叠后主体尺寸对不上 %g×%g×%g' % (L, W, H)
             elif bad:
                 model['why'] = '有配件折出界（%g×%g×%g）' % bad[0]
             elif faces:
-                shown, rev = orient_out(picked)
-                model.update(faces=shown, rev=rev, panels=panels, exact=True,
-                             parts=max(1, len(comps)),
-                             dropped=len(panels) - sum(len(g) for g in comps))
+                # 完整性：comps 覆盖的面板必须一块不少地折出来。fold() 的 BFS 只沿
+                # 压痕走，万一某块面板跟主体既没压痕相连、又被 components() 算进同一件，
+                # 它就会静默消失（不报错、面积判据也可能放过）。这里显式对数。
+                covered = sum(len(grp) for grp in comps)
+                if len(picked) != covered:
+                    model['why'] = ('纸件共 %d 块面板，只折出 %d 块（折叠树漏了 %d 块）'
+                                    % (covered, len(picked), covered - len(picked)))
+                else:
+                    shown, rev = orient_out(picked)
+                    model.update(faces=shown, rev=rev, flip=flip, panels=panels,
+                                 exact=True, parts=max(1, len(comps)),
+                                 dropped=len(panels) - covered)
+                    model['plines'] = fold3d.panel_lines(panels, segments)
             else:
                 model['why'] = '折叠结果为空'
     except Exception as e:
@@ -379,7 +566,8 @@ def build_model_from_dieline(g):
     界面会自动禁用折叠滑杆。
     """
     try:
-        panels = fold3d.build_panels(g.segments)
+        segments, glue_flaps = fold3d.attach_glue_flaps(g.segments)
+        panels = fold3d.build_panels(segments)
     except Exception:
         panels = None
     if panels is None or len(panels) < 4:
@@ -389,27 +577,39 @@ def build_model_from_dieline(g):
         comps = fold3d.components(panels)
         total = sum(panels.area) or 1.0
         kept = sum(panels.area[i] for grp in comps for i in grp)
-        if not comps or kept / total < 0.90:
+        covered = sum(len(grp) for grp in comps)
+        if not comps or kept / total < 0.95:
             # 一半以上的纸面都归不到任何纸件里：与其画个残缺模型，不如交给近似体/提示
             return {'faces': [], 'panels': None, 'exact': False, 'H': float(g.height or 1),
-                    'parts': 1}
-        faces, _h = fold3d.fold(panels, 90.0)
-    except Exception:
+                    'parts': 1,
+                    'why': '有 %.0f%% 的纸面归不到任何纸件' % (100 * (1 - kept / total))}
+        faces, _h, order = fold3d.fold(panels, 90.0, with_index=True)
+        if len(faces) != covered:
+            # 与 build_model 同一条不变量：覆盖的面板必须全折出来
+            return {'faces': [], 'panels': None, 'exact': False, 'H': float(g.height or 1),
+                    'parts': 1,
+                    'why': '纸件共 %d 块面板，只折出 %d 块（折叠树漏了 %d 块）'
+                           % (covered, len(faces), covered - len(faces))}
+    except Exception as e:
         return {'faces': [], 'panels': None, 'exact': False, 'H': float(g.height or 1),
-                'parts': 1}
+                'parts': 1, 'why': '折叠出错：%s' % e}
+    flip = _upside_down(panels)
+    if flip:
+        faces = _flip_faces(faces)
     shown, rev = orient_out([(list(f), 'body') for f in faces])
-    return {'faces': shown, 'rev': rev,
+    return {'faces': shown, 'rev': rev, 'flip': flip,
             'panels': panels, 'exact': True, 'H': float(g.height or 1),
-            'parts': max(1, len(comps))}
-
-
-def _rect_like(tex, tol=1.5):
-    """四个纹理坐标是否构成「从原点开始的轴对齐矩形」（平摊图的走法）。"""
-    (x0, y0), (x1, y1), (x2, y2), (x3, y3) = tex
-    return (abs(x0) < tol and abs(y0) < tol and
-            abs(y1 - y0) < tol and abs(x1 - x2) < tol and
-            abs(x3 - x0) < tol and abs(y3 - y2) < tol and
-            abs(x2) > tol and abs(y2) > tol)
+            'plines': fold3d.panel_lines(panels, segments),
+            'glue_flaps': glue_flaps, 'parts': max(1, len(comps)),
+            'dropped': len(panels) - covered}
+    flip = _upside_down(panels)
+    if flip:
+        faces = _flip_faces(faces)
+    shown, rev = orient_out([(list(f), 'body') for f in faces])
+    return {'faces': shown, 'rev': rev, 'flip': flip,
+            'panels': panels, 'exact': True, 'H': float(g.height or 1),
+            'plines': fold3d.panel_lines(panels, segments),
+            'glue_flaps': glue_flaps, 'parts': max(1, len(comps))}
 
 
 def _signed_volume(faces):
@@ -443,23 +643,21 @@ def orient_out(faces):
     return faces, False
 
 
-def build_flat_model(g, art=None):
+def build_flat_model(g):
     """把刀版平铺（不折）做成模型：一张纸 + 刀线。
 
     只识别出外轮廓、没有压痕的稿子折不成盒子；这时硬折出来的东西肯定是错的。
-    平摊图则一定对——图案和刀版本来就是同一套坐标。所以这里不做三角化、不切面板：
-    直接铺一张「图案大小的纸」，刀线画在纸上面。少一层几何，就少一层出错的地方。
+    平摊图则一定对——刀线画在它自己的坐标上。所以这里不做三角化、不切面板：
+    直接铺一张「刀版大小的纸」，刀线画在纸上面。少一层几何，就少一层出错的地方。
 
-    返回的 faces/polys 是同一块矩形（图案范围），lines 是刀线（三维段）。
+    返回的 faces/polys 是同一块矩形（刀版范围），lines 是刀线（三维段 + 类型）。
     """
-    segs = [(s.x1, s.y1, 0.0, s.x2, s.y2, 0.0)
+    segs = [(s.x1, s.y1, 0.0, s.x2, s.y2, 0.0, getattr(s, 'kind', 'cut'))
             for s in (getattr(g, 'segments', None) or [])]
-    if art is not None:
-        x0, y0 = float(art.x), float(art.y)
-        x1, y1 = x0 + float(art.w), y0 + float(art.h)
-    elif getattr(g, 'segments', None):
+    if getattr(g, 'segments', None):
         bx, by, bw, bh = g.bounds
-        x0, y0, x1, y1 = bx, by, bx + bw, by + bh
+        pad = max(bw, bh) * 0.03          # 留一圈白边，刀线不至于压在纸边上
+        x0, y0, x1, y1 = bx - pad, by - pad, bx + bw + pad, by + bh + pad
     else:
         x0, y0, x1, y1 = 0.0, 0.0, 1.0, 1.0
     quad = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
@@ -478,16 +676,22 @@ class BoxPreview(QWidget):
         self._faces = []
         self._panels = None
         self._ratio = 1.0         # 折叠比例 0..1
-        self._art = None          # core.pdfart.Art：客户稿图案
-        self._art_img = None      # 缩到 1600px 内的纹理
-        self._art_ppm = 1.0
         self._order = []          # faces[k] ↔ panels.polys[order[k]]
-        self._tris = {}           # 面板索引 → 三角化结果（耳切只需算一次）
+        self._plines = {}         # 面板序号 → 该面板上的刀线（展开图坐标）
         self._fixed = None        # 固定折叠比例（平摊模型锁死 0，滑杆不起作用）
         self._flat = False        # 平摊模型：直接铺面板，不折叠
         self._polys = []          # 平摊模型的面板多边形（mm）
-        self._lines = []          # 平摊模型上要画的刀线（三维段）
+        self._lines = []          # 平摊模型上要画的刀线（三维段 + 类型）
         self._rev = False         # 模型是否整体翻过面（法向朝外）
+        self._flip = False        # 模型是否倒着立（要整只翻过来才站得正）
+        self._exact = True        # False = 画的是近似体，不是这个刀版折出来的
+        self._why = ''            # 为什么只能给近似体
+        self._art = None          # 贴在面上的彩稿：{'image': QImage, 'rect': (x, y, w, h)}
+        self._pens = {
+            'cut': QPen(QColor(29, 33, 41), 1.3),
+            'crease': QPen(QColor(47, 127, 209), 1.1, Qt.DashLine),
+            'glue': QPen(QColor(208, 57, 43), 1.0, Qt.DotLine),
+        }
         self.yaw = math.radians(28)
         self.pitch = math.radians(18)
         self.zoom = 1.0
@@ -503,20 +707,25 @@ class BoxPreview(QWidget):
         """直接给面片（近似体 / 老接口）：[(顶点列表, 标签)]。"""
         self._faces = list(faces)
         self._panels = None
+        self._flip = False
         self._flat = False
         self._polys = []
         self._lines = []
+        self._plines = {}
         self.update()
 
     def set_model(self, model):
         was_flat = getattr(self, '_flat', False)
+        self._exact = bool(model.get('exact', True))
+        self._why = model.get('why') or ''
         self._panels = model.get('panels')
         self._fixed = model.get('fixed_fold')
         self._rev = bool(model.get('rev'))
+        self._flip = _upside_down(self._panels)
         self._flat = bool(model.get('flat'))
-        self._tris = {}
+        self._plines = model.get('plines') or {}
         if self._flat and model.get('polys'):
-            # 平摊图：一张纸 + 刀线，1:1 贴图案
+            # 平摊图：一张纸 + 刀线
             self._polys = [list(lp) for lp in model['polys']]
             self._lines = list(model.get('lines') or [])
             self._order = []
@@ -534,6 +743,11 @@ class BoxPreview(QWidget):
             self._polys = []
             self._lines = []
             self.set_shape(model['faces'])
+        if was_flat and not self._flat:
+            # 刚从平摊图换成折好的盒子：俯视角度只能看到盖子，回到斜视角才看得出立体
+            self.yaw, self.pitch, self.zoom = math.radians(28), math.radians(18), 1.0
+        self.setToolTip(('这个盒型只能给结构近似：%s' % self._why)
+                        if not self._exact else '')
         self.update()
 
     def _set_ratio(self, r):
@@ -546,148 +760,111 @@ class BoxPreview(QWidget):
                                        stagger=0.35, with_index=True)
         if getattr(self, '_rev', False):
             faces = [list(reversed(f)) for f in faces]
+        if self._flip:
+            faces = _flip_faces(faces)
         self._order = order
         self._faces = [(list(f), 'body') for f in faces]
-        self.update()
-
-    def setArt(self, art):
-        """贴客户稿图案：每个面板按它在展开图里的位置取纹理。
-
-        纹理缩到 1600px 以内——3D 窗口最大也就千把像素，用 150dpi 原图
-        每帧做几十次仿射采样会明显拖慢拖动。
-        """
-        self._art = art
-        self._art_img = None
-        if art is not None:
-            try:
-                from PIL import Image as _PILImage
-                im = art.image.convert('RGB')
-                maxpx = 1600
-                if max(im.width, im.height) > maxpx:
-                    k = maxpx / float(max(im.width, im.height))
-                    im = im.resize((max(1, int(im.width * k)), max(1, int(im.height * k))),
-                                   _PILImage.LANCZOS)
-                data = im.tobytes('raw', 'RGB')
-                self._art_img = QImage(data, im.width, im.height,
-                                       im.width * 3, QImage.Format_RGB888).copy()
-                self._art_ppm = im.width / max(1e-6, art.w)
-            except Exception:
-                self._art_img = None
-        if self._panels is not None:
-            self._set_ratio(self._ratio)     # 重算 order，顺带重绘
         self.update()
 
     def set_fold(self, r):
         self._set_ratio(r)
 
-    @staticmethod
-    def _affine(src, dst):
-        """三点定仿射：源三角形 → 目标三角形（QTransform 的 m11..dy）。"""
-        (x0, y0), (x1, y1), (x2, y2) = src
-        (X0, Y0), (X1, Y1), (X2, Y2) = dst
-        den = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
-        if abs(den) < 1e-9:
-            return None
-        m11 = ((X1 - X0) * (y2 - y0) - (X2 - X0) * (y1 - y0)) / den
-        m21 = ((X2 - X0) * (x1 - x0) - (X1 - X0) * (x2 - x0)) / den
-        m12 = ((Y1 - Y0) * (y2 - y0) - (Y2 - Y0) * (y1 - y0)) / den
-        m22 = ((Y2 - Y0) * (x1 - x0) - (Y1 - Y0) * (x2 - x0)) / den
-        return QTransform(m11, m12, m21, m22,
-                          X0 - m11 * x0 - m21 * y0,
-                          Y0 - m12 * x0 - m22 * y0)
+    def set_art(self, image, rect):
+        """给每个面贴一张彩稿。
 
-    def _paint_face_art(self, p, i, qpoly):
-        """给第 i 个面贴图案。
-
-        折叠是刚体变换，所以「展开多边形的第 j 个顶点」和「3D 面的第 j 个顶点」
-        是同一个点，投影后顺序不变。用**耳切法**把面板拆成三角形，每片用三点仿射
-        把对应那块纹理贴上去。
-
-        以前用「质心扇形」：凸面板没问题，但飞机盒顶盖是 10 个顶点的 L 形，质心
-        到各顶点的扇形会跨过凹口，多边形里留下一小块没有三角形覆盖 —— 贴图案时
-        那块就露出底色，看着像缺了个角（用户截图里顶面左半那块白）。耳切法对凹
-        多边形也能铺满。
+        image 是 QImage，rect 是这块图在「展开图坐标（mm）」里盖住的范围——
+        也就是模型面板所在的那套坐标。面与图的对应靠 _plane_map：面板顶点在
+        展开图上的位置映射到折好的三维位置，图案就按同一套坐标铺上去，所以
+        每个面取到的永远是它在展开图里那一块，不会串到别的面上。
         """
-        if self._art_img is None or self._art is None:
-            return
-        rev = getattr(self, '_rev', False)
-        if self._polys:
-            if i >= len(self._polys):
-                return
-            poly_mm, pid = self._polys[i], -1 - i
+        if image is None or image.isNull() or not rect or rect[2] <= 0 or rect[3] <= 0:
+            self._art = None
         else:
-            if self._panels is None or i >= len(self._order):
-                return
-            try:
-                pid = self._order[i]
-                poly_mm = self._panels.polys[pid]
-            except Exception:
-                return
-        # 模型整体翻过面（法向朝外）时，面片顶点是倒着排的；贴图的多边形要跟着
-        # 倒，否则「第 j 个顶点」两边指的不是同一个点，图案会左右反。
-        if rev and not self._polys:
-            poly_mm = list(reversed(poly_mm))
-        n = qpoly.count()
-        if n < 3 or len(poly_mm) != n:
-            return
-        ppm = self._art_ppm
-        ax, ay = self._art.x, self._art.y
-        tex = [((x - ax) * ppm, (y - ay) * ppm) for x, y in poly_mm]
-        scr = [(qpoly[j].x(), qpoly[j].y()) for j in range(n)]
-        if max(q[0] for q in scr) - min(q[0] for q in scr) < 4:
-            return                      # 屏幕上一两个像素，贴了也看不见
-        # 零厚度的纸只有一层，而纸盒的盖 / 底要折 180°，从外面看过去必然是「纸背」。
-        # 这时屏幕上的绕行方向与展开图相反，按同序贴图等于把图案镜像一遍——文字
-        # 左右反、上下倒（用户报的就是这个）。检测到定向相反就把屏幕顶点顺序倒过来，
-        # 让「展开图的第 j 个顶点」仍然落在屏幕上同一处，图案就正了。
-        # 纯色测试图看不出这个错，只有带字的内容才露馅。
-        if _poly_area2(tex) * _poly_area2(scr) < 0:
-            scr = scr[::-1]
-        tris = self._tris.get(pid)
-        if not tris:
-            tris = triangulate(poly_mm)
-            self._tris[pid] = tris
-        iw, ih = self._art_img.width(), self._art_img.height()
+            self._art = {'image': image, 'rect': tuple(float(v) for v in rect)}
+        self.update()
 
-        # 平摊图是「一张矩形纸贴整张图」：一次仿射画完，比切成两个三角形更准，
-        # 也不会在中间那条对角线上留一道缝。
-        if len(tex) == 4 and _rect_like(tex):
-            tr = self._affine([tex[0], tex[1], tex[3]], [scr[0], scr[1], scr[3]])
-            if tr is not None:
-                p.save()
-                p.setTransform(tr)
-                p.drawImage(QRectF(0, 0, iw, ih), self._art_img,
-                            QRectF(0, 0, iw, ih))
-                p.restore()
-                return
-        for a, b, c in tris:
-            tr = self._affine([tex[a], tex[b], tex[c]], [scr[a], scr[b], scr[c]])
-            if tr is None:
-                continue
-            xs = (tex[a][0], tex[b][0], tex[c][0])
-            ys = (tex[a][1], tex[b][1], tex[c][1])
-            # dst 是三角形在「纹理像素坐标系」里的外接矩形，必须是没裁过的原矩形：
-            # 它经 tr 映射成屏幕位置。src 才是取样区域，越界要裁。
-            # 以前两者共用同一个裁过的 rect——边缘面板的图案会整体内缩错位。
-            dst = QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
-            if dst.width() < 0.5 or dst.height() < 0.5:
-                continue
-            src = dst.intersected(QRectF(0, 0, iw, ih))
-            if src.isEmpty():
-                continue
-            # clip 与 dst 放在同一个坐标系（tex 纹理像素）里，由 tr 一起映射到屏幕。
-            # 用屏幕坐标建 clip 其实也能画对（Qt 把 clip 存在设备空间），但那样依赖
-            # Qt 的内部处理细节；统一到 tex 坐标系后，clip / dst / tr 三者自洽。
-            clip = QPainterPath()
-            clip.moveTo(tex[a][0], tex[a][1])
-            clip.lineTo(tex[b][0], tex[b][1])
-            clip.lineTo(tex[c][0], tex[c][1])
-            clip.closeSubpath()
-            p.save()
-            p.setTransform(tr)
-            p.setClipPath(clip)
-            p.drawImage(dst, self._art_img, src)
-            p.restore()
+    def _face_poly2d(self, i):
+        """第 i 个面对应的展开图多边形（与 _faces[i] 的顶点一一对应）。"""
+        if self._panels is not None and i < len(self._order):
+            poly = self._panels.polys[self._order[i]]
+        elif self._polys and i < len(self._polys):
+            poly = self._polys[i]
+        else:
+            return None
+        return list(reversed(poly)) if self._rev else poly
+
+    def _art_transform(self, i, lay):
+        """第 i 个面的「图案像素 → 屏幕」变换；没图或对不上时返回 None。"""
+        art = self._art
+        if not art or i >= len(self._faces):
+            return None
+        poly = self._face_poly2d(i)
+        if not poly:
+            return None
+        f = _plane_map(poly, self._faces[i][0])
+        if f is None:
+            return None
+        img = art['image']
+        x, y, w, h = art['rect']
+        rot, proj = lay['rot'], lay['proj']
+        dst = []
+        for mx, my in ((x, y), (x + w, y), (x, y + h)):
+            q = proj(rot(f(mx, my)))
+            dst.append((q.x(), q.y()))
+        return _affine([(0.0, 0.0), (float(img.width()), 0.0),
+                        (0.0, float(img.height()))], dst)
+
+    def _paint_face_art(self, p, i, lay):
+        """把彩稿按该面的展开图位置铺上去；铺完返回 True。"""
+        t = self._art_transform(i, lay)
+        if t is None:
+            return False
+        path = QPainterPath()
+        path.addPolygon(QPolygonF([QPointF(x, y) for x, y in lay['polys'][i]]))
+        p.save()
+        p.setClipPath(path, Qt.IntersectClip)
+        p.setTransform(t)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.drawImage(0, 0, self._art['image'])
+        p.restore()
+        return True
+
+    def _face_lines(self, i, lay):
+        """第 i 个面上的刀线在屏幕上的位置：[(起点, 终点, 类型)]。
+
+        面板在展开图上的坐标先经 _plane_map 映射到折好的三维位置，再跟着当前视角
+        投影。折叠是刚体变换，所以面板边上的线折完正好落在那个面的边上。
+        """
+        if not self._plines or self._panels is None or i >= len(self._order):
+            return []
+        pid = self._order[i]
+        lines = self._plines.get(pid)
+        if not lines:
+            return []
+        poly = self._panels.polys[pid]
+        if self._rev:                       # 面片顶点倒过序，配对也要跟着倒
+            poly = list(reversed(poly))
+        f = _plane_map(poly, self._faces[i][0])
+        if f is None:
+            return []
+        rot, proj = lay['rot'], lay['proj']
+        return [(proj(rot(f(*a))), proj(rot(f(*b))), kind) for a, b, kind in lines]
+
+    def _paint_lines(self, p, i, lay):
+        for a, b, kind in self._face_lines(i, lay):
+            p.setPen(self._pens.get(kind, self._pens['cut']))
+            p.drawLine(a, b)
+
+    def _paint_legend(self, p):
+        """左下角一行小图例：线型对应哪种刀线。"""
+        p.setFont(QFont('Microsoft YaHei', 8))
+        y = self.height() - 12 - 14 * len(LEGEND)
+        for kind, name in LEGEND:
+            p.setPen(self._pens[kind])
+            p.drawLine(QPointF(10, y + 7), QPointF(32, y + 7))
+            p.setPen(QColor(110, 110, 110))
+            p.drawText(QRectF(37, y, 60, 14), Qt.AlignLeft | Qt.AlignVCenter, name)
+            y += 14
 
     @property
     def exact(self):
@@ -763,14 +940,19 @@ class BoxPreview(QWidget):
         def proj(q):
             return QPointF(ox + (q[0] - cx) * sc, oy - (q[2] - cz) * sc)
 
-        glued = _glued_flags(self._faces)
+        glued, glue_hosts = _glued_flags(self._faces, with_hosts=True)
         normal = [_face_normal(f) for f in pts3d]
 
-        # 排序：先画远的。同在墙壁平面上的糊口板/内衬排在墙板之前，让墙板后画盖住它。
+        # 排序：先画远的。共面粘口与墙板的平均深度会随形状和视角变化，必须借用
+        # 宿主的深度并稍微提前，否则旋转时粘口会突然盖到外墙上，看着像面片变形。
         def _depth(i):
             return sum(q[1] for q in pts3d[i]) / len(pts3d[i])
 
-        order = sorted(range(len(pts3d)), key=lambda i: (-_depth(i), 0 if glued[i] else 1))
+        depth = [_depth(i) for i in range(len(pts3d))]
+        for i, host in enumerate(glue_hosts):
+            if host is not None:
+                depth[i] = max(depth[i], depth[host] + 1e-6)
+        order = sorted(range(len(pts3d)), key=lambda i: (-depth[i], 0 if glued[i] else 1))
         return {
             'pts3d': pts3d,
             'polys': [[(q.x(), q.y()) for q in (proj(v) for v in f)] for f in pts3d],
@@ -837,21 +1019,8 @@ class BoxPreview(QWidget):
         for i in order:
             n = normal[i]
             if n[1] >= 0:                                      # 背朝镜头 → 属于内壁
-                # 有客户稿时内壁也铺图案（压暗一档）：折叠拖到一半时，朝上的全是
-                # 纸背面，整盒会突然变白纸，看着像贴图失效。预览工具优先让人
-                # 看清「图案在盒子上长什么样」，不追求严格的正反面物理。
-                #
-                # glued 的板（贴在同色墙面上的内衬、飞机盒卷边条）以前不贴图案，
-                # 结果顶盖一旦被判成内壁就露出一块纸背色的"缺口"——用户截图里
-                # 顶面左半那块白。现在一律贴：宁可多贴一块，也不要看起来缺一面。
-                if self._art_img is not None:
-                    p.setPen(QPen(QColor(206, 198, 184), 0.8))
-                    p.setBrush(QColor(*TAG_COLORS['inner']))
-                    p.drawPolygon(polys[i])
-                    p.save()
-                    p.setOpacity(0.72)
-                    self._paint_face_art(p, i, polys[i])
-                    p.restore()
+                # 内壁不画刀线：它要么被前面的外墙盖住（画了会从外墙上透出来），
+                # 要么是敞口盒型里看到的纸背，线型对不上号反而误导。
                 continue
             tag = self._faces[i][1] if i < len(self._faces) else 'body'
             # 纸张是漫反射：环境光占大头，背光面只是略暗，压黑了会像破洞
@@ -865,31 +1034,61 @@ class BoxPreview(QWidget):
             p.setPen(pen)
             p.setBrush(col)
             p.drawPolygon(polys[i])
-            if self._art_img is not None:
-                # 先铺底色再贴图：三角形之间抗锯齿会留发丝缝，底色正好兜住
-                self._paint_face_art(p, i, polys[i])
+            if self._paint_face_art(p, i, lay):
+                # 图案铺完再压一层明暗：纸面是漫反射，背光面略暗，图案才看得出立体
+                dim = int(255 * (1.0 - shade))
+                if dim > 0:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(0, 0, 0, dim))
+                    p.drawPolygon(polys[i])
+                p.setBrush(Qt.NoBrush)       # 贴图盖掉了半圈边线，描边补回来
                 p.setPen(pen)
-                p.setBrush(Qt.NoBrush)
-                p.drawPolygon(polys[i])      # 贴图后补描边，否则整盒糊成一片
+                p.drawPolygon(polys[i])
+            self._paint_lines(p, i, lay)
 
         # ── 平摊图上的刀线 ────────────────────────────────
-        # 平摊模型只铺一张纸，刀线单独画：刀线是矢量，画在贴图上比切面板再贴准得多
+        # 平摊模型只铺一张纸，刀线直接按自己的坐标画，不需要跟着面板折
         if self._lines:
             rot, proj = lay['rot'], lay['proj']
-            for x1, y1, z1, x2, y2, z2 in self._lines:
+            for x1, y1, z1, x2, y2, z2, kind in self._lines:
                 a = proj(rot((x1, y1, z1)))
                 b = proj(rot((x2, y2, z2)))
-                p.setPen(QPen(QColor(29, 33, 41, 210), 1.0))
+                p.setPen(self._pens.get(kind, self._pens['cut']))
                 p.drawLine(a, b)
+        if self._lines or self._plines:
+            self._paint_legend(p)
+        if not self._exact:
+            self._paint_badge(p)
         p.end()
+
+    def _paint_badge(self, p):
+        """右上角直接标明「这是结构近似」。
+
+        exact=False 时画的是按长宽高拼的近似体——尺寸对，结构只是示意，不是这个刀版
+        折出来的。以前只在下方信息区写一句「结构近似」，看 3D 区的人容易当成真结果
+        （12-09 报「图明明是错的你却说对」）。标在图上，躲不过去。
+        """
+        f = QFont('Microsoft YaHei', 8)
+        f.setBold(True)
+        p.setFont(f)
+        text = '结构近似'
+        fm = p.fontMetrics()
+        w = fm.horizontalAdvance(text) + 18
+        h = fm.height() + 7
+        r = QRectF(self.width() - w - 10, 10, w, h)
+        p.setPen(QPen(QColor(181, 84, 11), 1.0))
+        p.setBrush(QColor(255, 243, 227))
+        p.drawRoundedRect(r, 4, 4)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QColor(146, 64, 6))
+        p.drawText(r, Qt.AlignCenter, text)
 
 
 def show_preview(parent, kind, kind_name, L, W, H=0, model=None, title=None, note=None):
     """弹出非模态 3D 预览窗（父窗口负责保留引用）。
 
     model 可直接传入（导入的客户刀版走 build_model_from_dieline）。
-    客户稿图案不从这里贴：贴图的入口只在「客户稿 3D」页（那个页面自己用
-    BoxPreview + setArt），制版的 3D 就是看结构。
+    这里和「客户稿 3D」页画的是同一种东西：白盒 + 刀线；页面上有彩稿时还会贴图。
     """
     if model is None:
         model = build_model(kind, L, W, H)

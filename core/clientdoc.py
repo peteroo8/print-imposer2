@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 """客户稿件：一份 PDF / AI / 图片 → 整页彩稿 + 可选刀线 + 一个能看的 3D。
 
-为什么单独一个模块，而不是塞进制版页
---------------------------------------
-客户稿是「别人的稿」，我们只借来看效果：图案不导出、不改刀线、不落盘。
-之前它长在制版页里，入口一多就互相打架——加载一张没有刀线层的稿子，要先问
-「垫在刀版下还是换底图」，问完再裁、再铺满，每一步都可能只显示其中一块。
-现在状态集中在这里：一个文件 = 一页彩稿 + 可选一份刀线 + 一个 3D 模型，
-页面只做四件事：打开 / 选页 / 套盒型 / 看。
+模块边界
+--------
+客户稿是「别人的稿」，默认只借来看效果：图案不导出、不改刀线、不落盘。
+状态集中在这里：一个文件 = 一页彩稿 + 可选一份刀线 + 一个 3D 模型。
+独立客户稿页和制版页内的客户稿工作区复用同一组件；只有用户明确点
+「应用到制版画板」时，识别出的刀线才进入制版编辑与导出流程。
 
 坐标系
 ------
@@ -17,9 +16,11 @@
 两份数据的分工
 --------------
 - `die`：客户稿里 dao / Die cut 专色层的真实刀线，用来叠在彩稿上看轮廓、
-  也用来判断能不能按客户刀版真折（多数客户稿只画外轮廓，没有一条压痕）。
-- `kind/L/W/H`：套一个盒型库里的结构。客户的稿子没有折线时，只能靠它给
-  一个几何正确的盒子，把图案贴上去看效果——这是 3D 能出图的兜底。
+  也用来判断能不能按客户刀版真折。客户稿常只画外轮廓、零星几条压痕，
+  面板之间的折线没画——`core.diecomplete` 按它自己已有的压痕位置补齐，
+  补得起来就按彩稿自己的刀版折，图案 1:1 贴上去（3D 和彩稿对得上）。
+- `kind/L/W/H`：补不出来时的兜底，套一个盒型库里的结构。库里的面板位置是按
+  参数算的，和彩稿上真实的面板边界对不齐，所以它只在彩稿自己折不起来时用。
 """
 import math
 import os
@@ -29,8 +30,8 @@ from PIL import Image
 
 from core import pdfart
 from core.ai_import import import_dieline, page_list
-from core.dieline import box, LINE_CREASE, KIND_NAMES
-from core import die_extract
+from core.dieline import box, Dieline, Seg, LINE_CREASE, KIND_NAMES
+from core import die_extract, kindfit, diecomplete
 
 MAX_PX = 6000
 IMAGE_EXT = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')
@@ -68,10 +69,14 @@ class ClientDoc(object):
         self.is_image = False
         # 套盒型（客户稿没折线时的兜底）
         self.kind = None
+        self.kind_forced = False  # 用户自己选的盒型：优先于「按彩稿自己的刀版折」
         self.L = self.W = self.H = 0.0
+        self.rot90 = False       # 客户稿竖着排：贴图前把图案转 90°
+        self.kind_auto = None    # 自动识别出来的那个候选（None = 手动选 / 没识别）
         self.fit = FIT_STRETCH
         self.region = None       # 贴到盒子上的那一块（页面 mm）；None = 整页
         self._fold_cache = None
+        self._own_cache = None
 
     @property
     def loaded(self):
@@ -114,9 +119,10 @@ class ClientDoc(object):
         都要重选一次盒子会让人烦。
         """
         kind, dims, fit = self.kind, (self.L, self.W, self.H), self.fit
+        forced = self.kind_forced
         self.reset()
         if kind:
-            self.use_kind(kind, *dims)
+            self.use_kind(kind, *dims, forced=forced)
         self.fit = fit
         if not path or not os.path.exists(path):
             self.problem = '文件不存在或没有读权限：%s' % (path or '（空路径）')
@@ -246,9 +252,10 @@ class ClientDoc(object):
             self.problem = '这张图片读不出来：%s' % _short(e)
             return False
         kind, dims, fit = self.kind, (self.L, self.W, self.H), self.fit
+        forced = self.kind_forced
         self.reset()
         if kind:
-            self.use_kind(kind, *dims)
+            self.use_kind(kind, *dims, forced=forced)
         self.fit = fit
         self.path = path
         self.name = os.path.basename(path)
@@ -269,8 +276,14 @@ class ClientDoc(object):
         return True
 
     # ── 盒型兜底 ────────────────────────────────────
-    def use_kind(self, kind, L, W, H):
-        """套一个盒型库结构（客户/老板看得懂的盒子），图案照旧来自客户稿。"""
+    def use_kind(self, kind, L, W, H, rot=False, auto=None, forced=False):
+        """套一个盒型库结构（客户/老板看得懂的盒子），图案照旧来自客户稿。
+
+        rot：客户稿是竖着排的，贴图前要把图案转 90°。
+        auto：自动识别出来的候选（dict），只用来在界面上说明「凭什么套这个盒型」。
+        forced：用户自己选的盒型。彩稿自己的刀版折得起来时默认还是按彩稿折，
+                只有用户明确点了某个盒型才换成库里的结构。
+        """
         try:
             L, W, H = float(L), float(W), float(H)
         except (TypeError, ValueError):
@@ -278,12 +291,86 @@ class ClientDoc(object):
         if not kind or kind not in KIND_NAMES or min(L, W, H) <= 0:
             return False
         self.kind = kind
+        self.kind_forced = bool(forced)
         self.L, self.W, self.H = L, W, H
+        self.rot90 = bool(rot)
+        self.kind_auto = auto
         return True
 
     def clear_kind(self):
         self.kind = None
+        self.kind_forced = False
         self.L = self.W = self.H = 0.0
+        self.rot90 = False
+        self.kind_auto = None
+
+    # ── 彩稿自己的刀版（缺的压痕按它自己的几何补上）──────
+    def _completed(self):
+        """(补完压痕的刀版, 补上去的那几段)。按刀版对象缓存。"""
+        if self.die is None:
+            return None, []
+        cache = self._own_cache
+        if cache is None or cache[0] is not self.die:
+            try:
+                segs, added = diecomplete.complete(self.die.segments)
+            except Exception:
+                segs, added = list(self.die.segments), []
+            g = Dieline(name='客户刀版（已补压痕）' if added else '客户刀版',
+                        kind='own', width=self.die.width, height=self.die.height,
+                        segments=segs)
+            cache = (self.die, g, added)
+            self._own_cache = cache
+        return cache[1], cache[2]
+
+    def own_die(self):
+        """客户自己的刀版 + 补出来的压痕，和彩稿同一套页面坐标。"""
+        return self._completed()[0]
+
+    def added_die(self):
+        """补上去的那几段压痕（展开图里橙色那套）；没补过返回 None。"""
+        added = self._completed()[1]
+        if not added:
+            return None
+        return Dieline(name='补的压痕', kind='own', width=self.die.width,
+                       height=self.die.height, segments=added)
+
+    @property
+    def own_fold(self):
+        """3D 是不是按彩稿自己的刀版折的（用户硬选了盒型就不算）。"""
+        return self.own_die() is not None and self.can_fold_die and not self.kind_forced
+
+    def scope_segments(self):
+        """识别盒型时实际用到的那几段刀线（框了「识别范围」就只算框里的）。"""
+        if self.die is None or not self.die.segments:
+            return []
+        segs = self.die.segments
+        if self.region is not None:
+            x, y, w, h = self.region
+            inside = [s for s in segs
+                      if min(s.x1, s.x2) >= x - 1.0 and max(s.x1, s.x2) <= x + w + 1.0
+                      and min(s.y1, s.y2) >= y - 1.0 and max(s.y1, s.y2) <= y + h + 1.0]
+            if len(inside) >= 6:
+                return inside
+        return list(segs)
+
+    def guess_kind(self, limit=5, kinds=None):
+        """这份刀版最像库里的哪些盒型 → [{kind,name,L,W,H,score,rot,miss}]。
+
+        只认「识别范围」里的线：一页排五款内托时，整页外框会把五款算成一只盒子。
+        kinds 默认全库；界面只传能折出 3D 的那些。
+        """
+        segs = self.scope_segments()
+        if not segs:
+            return []
+        crop = Dieline(name='识别范围', kind='crop', width=0, height=0, segments=segs)
+        return kindfit.guess(crop, kinds=kinds, limit=limit)
+
+    def apply_guess(self, cand):
+        """把一个识别候选套上（尺寸、是否转 90° 都按识别结果）。"""
+        if not cand:
+            return False
+        return self.use_kind(cand['kind'], cand['L'], cand['W'], cand['H'],
+                             rot=cand.get('rot'), auto=cand)
 
     def reedetect_die(self):
         """重新从彩稿里找刀线（不换页，也不管刚才找到的是什么）。
@@ -443,28 +530,33 @@ class ClientDoc(object):
         return sum(1 for s in self.die.segments if s.kind == LINE_CREASE)
 
     def fold_probe(self):
-        """这份刀版能不能真折。返回 dict(ok, why, panels, parts)。
+        """这份刀版能不能真折。返回 dict(ok, why, panels, parts, added)。
 
         「有压痕」不等于「折得起来」：压痕可能没接在刀线上、可能只覆盖一角。
         真正的判据是切成面板之后——面板够多、纸件够少、纸面几乎全用上。
         2026-12-08 的「桃酥」稿（只有外轮廓 + 2 条锁底斜线）就是这样：压痕有 15 段，
         但切出 4 张纸、只有 2 个铰链，折起来是一堆平板，不是盒子。
+
+        探的是「补完压痕之后」的刀版（见 core.diecomplete）：客户稿没画面板之间
+        的折线是常态，补上之后才折得起来。
         """
-        key = id(self.die)
-        if getattr(self, '_fold_cache', None) and self._fold_cache[0] == key:
-            return self._fold_cache[1]
+        g = self.own_die()
+        cache = self._fold_cache
+        if cache is not None and cache[0] is g:
+            return cache[1]
         from core import fold3d
-        res = {'ok': False, 'why': '', 'panels': 0, 'parts': 0}
-        if self.die is None:
+        res = {'ok': False, 'why': '', 'panels': 0, 'parts': 0,
+               'added': len(self._completed()[1])}
+        if g is None:
             res['why'] = '没有刀线'
-        elif self.die_creases < 3:
+        elif sum(1 for s in g.segments if s.kind == LINE_CREASE) < 3:
             res['why'] = '刀线里没有压痕线（只有外轮廓），折不起来'
         else:
             try:
-                pan = fold3d.build_panels(self.die.segments)
+                pan = fold3d.build_panels(g.segments)
                 comps = fold3d.components(pan)
                 total = sum(pan.area) or 1.0
-                kept = sum(pan.area[i] for g in comps for i in g)
+                kept = sum(pan.area[i] for grp in comps for i in grp)
                 res.update(panels=len(pan), parts=len(comps))
                 if len(pan) < 5:
                     res['why'] = '压痕没把刀版切成面板（只切出 %d 块）' % len(pan)
@@ -479,7 +571,7 @@ class ClientDoc(object):
                     res['ok'] = True
             except Exception as e:
                 res['why'] = '切面板出错：%s' % e
-        self._fold_cache = (key, res)
+        self._fold_cache = (g, res)
         return res
 
     @property
@@ -496,6 +588,8 @@ class ClientDoc(object):
         """
         if die is None or self.art is None:
             return False, 0.0, ''
+        if die is self.own_die() or die is self.die:
+            return True, 0.0, ''        # 客户自己的刀版：本来就是同一套坐标
         x, y, w, h = die.bounds
         if w <= 1 or h <= 1:
             return False, 0.0, ''
@@ -505,6 +599,9 @@ class ClientDoc(object):
         if aw <= 1 or ah <= 1:
             return False, 0.0, ''
         ra, rd = aw / ah, w / h
+        if self.rot90:
+            # 客户稿竖着排：刀版的长边对着图案的短边，比的时候要反过来
+            rd = h / w
         diff = abs(math.log(ra / rd)) if ra > 0 and rd > 0 else 9.0
         pct = (math.exp(diff) - 1.0) * 100.0
         ok = pct <= 12.0
@@ -515,23 +612,60 @@ class ClientDoc(object):
         return ok, pct, why
 
     def die_for_view(self):
-        """3D 用哪份几何：套了盒型就用盒型，否则用客户刀版（可折时）。"""
+        """3D 用哪份几何：彩稿自己的刀版折得起来就用它（图案 1:1，不会串面）；
+        折不起来、或用户硬点了某个盒型，才用盒型库的结构。"""
+        if self.own_fold:
+            return self.own_die()
         if self.kind:
-            g = box(self.kind, self.L, self.W, self.H)
-            return g
-        if self.die is not None and self.can_fold_die:
-            return self.die
+            return box(self.kind, self.L, self.W, self.H)
         return None
+
+    def struct_die(self):
+        """展开图上「软件补的线」，和彩稿同一套坐标。
+
+        彩稿自己的刀版折得起来时 = 补的那几条压痕（橙色）；否则按当前盒型补一份
+        完整刀版，外框对外框，竖排就转 90°（与 kindfit 识别时用的是同一个变换）。
+        没套盒型、也没补过线时返回 None。
+        """
+        if self.own_fold:
+            return self.added_die()
+        segs = self.scope_segments()
+        if not self.kind or len(segs) < 6:
+            return None
+        xs = [v for s in segs for v in (s.x1, s.x2)]
+        ys = [v for s in segs for v in (s.y1, s.y2)]
+        cx, cy = min(xs), min(ys)
+        cw, ch = max(xs) - cx, max(ys) - cy
+        if cw <= 1.0 or ch <= 1.0:
+            return None
+        g = box(self.kind, self.L, self.W, self.H)
+        gx, gy, gw, gh = g.bounds
+        if gw <= 1.0 or gh <= 1.0:
+            return None
+        rot = self.rot90
+        out = []
+        for s in g.segments:
+            u1, v1 = (s.x1 - gx) / gw, (s.y1 - gy) / gh
+            u2, v2 = (s.x2 - gx) / gw, (s.y2 - gy) / gh
+            if rot:
+                u1, v1, u2, v2 = v1, 1.0 - u1, v2, 1.0 - u2
+            out.append(Seg(cx + u1 * cw, cy + v1 * ch, cx + u2 * cw, cy + v2 * ch,
+                           kind=s.kind))
+        return Dieline(name='补的刀版 · %s' % KIND_NAMES.get(self.kind, self.kind),
+                       kind=self.kind, width=cw, height=ch, segments=out)
 
     def art_for(self, die):
         """给 die 配一块图案。
 
-        客户刀版：直接用整页稿（两者坐标本来就是一套，不用裁也不用缩放）。
-        套盒型：先把「贴图范围」（默认自动猜的一块，可以手动框）裁出来，再缩到
+        客户自己的刀版（补完压痕的那份 / 原件）：直接用整页稿——两者坐标本来就是
+        一套，不用裁也不用缩放，每个面取到的都是它自己那一块图案。
+        套盒型：先把「识别范围」（默认自动猜的一块，可以手动框）裁出来，再缩到
         刀版范围——拉伸还是等比裁切看 fit。
         """
         if die is None or self.art is None:
             return None
+        if die is self.own_die() or die is self.die:
+            return self.art
         if not self.kind:
             return self.art
         x, y, w, h = die.bounds
@@ -540,6 +674,9 @@ class ClientDoc(object):
         src = self.art.crop(*self.region) if self.region is not None else self.art
         ppm = min(src.ppm, pdfart.MAX_PX / float(max(w, h)))
         im = src.image
+        if self.rot90:
+            # 识别时按「生成刀版 (u,v) ← 图案 (v, 1-u)」比对的，这里是它的逆变换
+            im = im.transpose(Image.ROTATE_270)
         tw, th = max(1, int(round(w * ppm))), max(1, int(round(h * ppm)))
         try:
             if self.fit == FIT_COVER:
@@ -575,6 +712,9 @@ class ClientDoc(object):
                 bits.append('自动识别')
             if self.die_creases:
                 bits.append('压痕 %d 条' % self.die_creases)
+            n_add = len(self._completed()[1])
+            if n_add:
+                bits.append('软件补压痕 %d 段' % n_add)
         elif not self.is_image:
             bits.append('没有刀线')
         return '　·　'.join(bits)
@@ -593,10 +733,23 @@ class ClientDoc(object):
             n_bad += int(m.group(1)) if m else 1
         if n_bad:
             out.insert(0, '客户刀版有 %d 处刀线交叉（含细微对不齐），交刀模厂前核对。' % n_bad)
-        if self.kind:
-            out.append('3D 用的是盒型库里的「%s」%g×%g×%g mm，图案取自客户稿——'
-                       '盒子结构按这个盒型算，不是客户刀版折出来的。'
-                       % (KIND_NAMES.get(self.kind, self.kind), self.L, self.W, self.H))
+        if self.own_fold:
+            added = self._completed()[1]
+            out.append('3D 按彩稿自己的刀版折：'
+                       + ('客户稿没画面板之间的折线，按它已有压痕的位置补了 %d 段'
+                          '（展开图里橙色那几段）；' % len(added) if added else '')
+                       + '图案按原坐标 1:1 贴在各个面上。')
+        elif self.kind:
+            if self.kind_auto:
+                out.append('盒型是自动识别出来的：%s %g×%g×%g mm（相似度 %.2f%s）。'
+                           '盒子结构按这个盒型算，图案取自客户稿。'
+                           % (KIND_NAMES.get(self.kind, self.kind), self.L, self.W,
+                              self.H, self.kind_auto.get('score', 0.0),
+                              '，客户稿竖排已转 90°' if self.rot90 else ''))
+            else:
+                out.append('3D 用的是盒型库里的「%s」%g×%g×%g mm，图案取自客户稿——'
+                           '盒子结构按这个盒型算，不是客户刀版折出来的。'
+                           % (KIND_NAMES.get(self.kind, self.kind), self.L, self.W, self.H))
             if self.die is not None and not self.can_fold_die:
                 out.append('客户刀版里没有完整的压痕线（%s），原样折不起来，'
                            '所以用盒型代替结构。' % (self.fold_probe().get('why') or ''))

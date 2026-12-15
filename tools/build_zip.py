@@ -11,11 +11,14 @@ import shutil
 import sys
 import zipfile
 
-ROOT = 'D:/印刷制版工作台_完整包'
-OUT = ROOT + '.zip'
+# 2026-12-14 归拢后交付点收敛成一个：D:\印刷制版工作台。
+# 原来的 D:\印刷制版工作台_完整包 / D:\PrintWorkbench 都已删除（合并进主目录），
+# 所以 ROOT / REF_EXE 必须指向它还活着的位置，否则这个脚本一跑就找不到目录。
+ROOT = 'D:/印刷制版工作台'
+OUT = 'D:/印刷制版工作台.zip'
 PART = OUT + '.part'
-TOP = '印刷制版工作台_完整包'
-REF_EXE = 'D:/PrintWorkbench/workbench.exe'
+TOP = '印刷制版工作台'
+REF_EXE = 'D:/印刷制版工作台/印刷制版工作台.exe'
 # 交付包根层只允许这几样。以前靠扩展名黑名单——用户往根目录扔一份 .jpg/.xlsx
 # 测试稿就会混进包，而且校验与打包共用同一份名单，漏了也不会报。改成白名单后，
 # 白名单外的东西一律不打包并在终端点名，包内再反向校验一次。
@@ -24,7 +27,11 @@ ROOT_ALLOW_DIRS = {'源码'}
 SKIP_EXT = ('.pyc', '.pdf', '.svg', '.ai', '.eps', '.png', '.jpg', '.jpeg',
             '.tif', '.tiff', '.psd', '.zip', '.rar', '.7z', '.log',
             '.doc', '.docx', '.xls', '.xlsx')
-SKIP_DIR = ('__pycache__', 'data')     # data/ 是用户自己的版式与界面状态，不进交付包
+SKIP_DIR = ('__pycache__', 'data', 'dist', 'build')
+#   data/  用户自己的版式与界面状态，不进交付包
+#   dist/  PyInstaller 产物，里面那个 workbench.exe 与根层交付 EXE 重复
+#          （包内只允许一个 .exe，否则「包内 EXE 哈希」这条检查分不清该信哪个）
+#   build/ PyInstaller 中间产物（实测 workbench.pkg 有 59MB，把包从 60MB 撑到 124MB）
 
 
 def sha(data):

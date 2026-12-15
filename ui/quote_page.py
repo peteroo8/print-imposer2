@@ -11,7 +11,7 @@ from PySide6.QtGui import QDesktopServices
 
 from core.materials import PAPER_SPECS, PROCESS_SPECS, SHEET_SIZES
 from core.pricing import QuoteParams, calc
-from core.quoteout import export_quote_pdf, rmb_upper, suggest_filename
+from core.quotetext import rmb_upper, suggest_filename
 from ui import theme
 
 
@@ -290,6 +290,7 @@ class QuotePage(QWidget):
         if not path.lower().endswith('.pdf'):
             path += '.pdf'
         try:
+            from core.quoteout import export_quote_pdf   # reportlab 只在导出时才导入
             export_quote_pdf(path, self.result, self._params(), meta)
         except Exception as e:                     # 磁盘占用/权限/字体等
             QMessageBox.critical(self, '导出失败', '%s\n\n目标：%s' % (e, path))

@@ -21,10 +21,13 @@
 - 返回 3D 顶点列表，不带材质；着色由界面负责。
 """
 
+import copy
 import math
 
 LINE_GLUE = 'glue'
+GLUE_CREASE = 'glue_crease'
 _Q = 100.0                 # 量化精度：0.01mm
+GLUE_GAP = 2.0
 # 折叠方向：-1 表示折向 +z（纸的正面）。
 #
 # 刀版坐标是「y 向下」（页面约定），而折叠把 (x, y) 当 3D 平面、z 向上立起来。
@@ -207,7 +210,7 @@ def arrange(segments):
                 continue
             e = (u, v) if u < v else (v, u)
             old = out.get(e)
-            if old is None or (old == LINE_GLUE and kind != LINE_GLUE):
+            if old is None or kind == GLUE_CREASE or (old == LINE_GLUE and kind != LINE_GLUE):
                 out[e] = kind
             elif old == 'crease' and kind == 'cut':
                 out[e] = 'cut'              # 同一段既是刀又是压痕：按刀算
@@ -218,10 +221,11 @@ def arrange(segments):
 class Panels(object):
     """刀版切出来的面板与压痕铰链。"""
 
-    def __init__(self, polys, keys, creases):
+    def __init__(self, polys, keys, creases, glue_creases=None):
         self.polys = polys                 # [[(x, y), ...], ...] 逆时针
         self.keys = keys                   # [[节点键, ...], ...] 与 polys 一一对应
         self.creases = creases             # [((ka, kb), 面i, 面j), ...]
+        self.glue_creases = glue_creases or set()
         self.area = [abs(_area(p)) for p in polys]
         self.centroid = [_centroid(p) for p in polys]
 
@@ -229,8 +233,62 @@ class Panels(object):
         return len(self.polys)
 
 
+GAP_TOL = 1.5          # 压痕端点离别的端点不到这么远，就当它本来就画到那儿
+
+
+def _close_crease_gaps(segments, tol=GAP_TOL):
+    """把「差一点点没接上」的压痕端点补到近邻端点上，返回 (线段表, 补了几处)。
+
+    为什么需要
+    ----------
+    刀版画压痕时会留让位：`_auto_bottom` 的主翼根部压痕从 `x0 + 0.5×纸厚 + 0.5`
+    起笔（≈0.75mm），端点没顶到墙角。半边绕行要求边在节点处闭合，差这 0.75mm
+    就切不开面板 —— 侧壁和锁底主翼合成一块 200×185 的刚性板一起折起来，
+    自动锁底盒 140 的进深变成 186（2026-12-14 的 crashlock 缺陷，就是这一条）。
+
+    只沿压痕自身方向延长、且近邻点与压痕的垂距 ≤0.35mm、距离 ≤tol，
+    所以不会把无关的两条线粘到一起。延长是「把线补到墙角」，不改变刀版走向。
+    """
+    verts = set()
+    for s in segments or ():
+        verts.add((round(s.x1 * _Q), round(s.y1 * _Q)))
+        verts.add((round(s.x2 * _Q), round(s.y2 * _Q)))
+    out, moved = [], 0
+    for s in segments or ():
+        if getattr(s, 'kind', '') != 'crease':
+            out.append(s)
+            continue
+        pt = [(s.x1, s.y1), (s.x2, s.y2)]
+        for which in (0, 1):
+            x, y = pt[which]
+            ox, oy = pt[1 - which]
+            dx, dy = x - ox, y - oy
+            ln = math.hypot(dx, dy)
+            if ln < 1e-9:
+                continue
+            ux, uy = dx / ln, dy / ln
+            best = None
+            for (vx, vy) in verts:
+                px, py = vx / _Q, vy / _Q
+                d = math.hypot(px - x, py - y)
+                if d < 1e-6 or d > tol:
+                    continue
+                t = (px - ox) * ux + (py - oy) * uy
+                perp = abs((px - ox) * -uy + (py - oy) * ux)
+                if perp > 0.35 or t <= ln:       # 必须在延长线方向上，不能改走向
+                    continue
+                if best is None or d < best[0]:
+                    best = (d, px, py)
+            if best is not None:
+                pt[which] = (best[1], best[2])
+                moved += 1
+        out.append(type(s)(pt[0][0], pt[0][1], pt[1][0], pt[1][1], s.kind))
+    return out, moved
+
+
 def build_panels(segments, min_area=0.4):
     """把刀版线段切成面板。segments 需有 x1/y1/x2/y2/kind 属性。"""
+    segments, _moved = _close_crease_gaps(segments)
     edges = arrange(segments)
     if not edges:
         return Panels([], [], [])
@@ -274,13 +332,164 @@ def build_panels(segments, min_area=0.4):
         for i in range(n):
             owner[(ks[i], ks[(i + 1) % n])] = fi
     for a, b, kind in edges:
-        if kind != 'crease':
+        if kind not in ('crease', GLUE_CREASE):
             continue
         fi, fj = owner.get((a, b)), owner.get((b, a))
         if fi is not None and fj is not None and fi != fj:
             pan.creases.append(((a, b), fi, fj))
+            if kind == GLUE_CREASE:
+                pan.glue_creases.add((a, b) if a < b else (b, a))
     pan.owner = owner
     return pan
+
+
+def _poly_edges(poly):
+    for i, a in enumerate(poly):
+        yield a, poly[(i + 1) % len(poly)]
+
+
+def _edge_overlap(a, b, c, d):
+    vx, vy = b[0] - a[0], b[1] - a[1]
+    wx, wy = d[0] - c[0], d[1] - c[1]
+    lv = math.hypot(vx, vy) or 1.0
+    lw = math.hypot(wx, wy) or 1.0
+    if abs(vx * wy - vy * wx) / (lv * lw) > math.sin(math.radians(3.0)):
+        return None
+    if max(abs((c[0] - a[0]) * vy - (c[1] - a[1]) * vx),
+           abs((d[0] - a[0]) * vy - (d[1] - a[1]) * vx)) / lv > GLUE_GAP:
+        return None
+    tc = [((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / (lv * lv) for p in (c, d)]
+    td = [((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / (lv * lv) for p in (a, b)]
+    lo = max(0.0, min(tc), min(td))
+    hi = min(1.0, max(tc), max(td))
+    overlap = max(0.0, hi - lo) * lv
+    if overlap < 0.8 * min(lv, lw):
+        return None
+    return overlap / min(lv, lw)
+
+
+def _find_glue_flap(panels):
+    comps = components(panels, min_part=0.0)
+    if len(comps) < 2:
+        return None
+    main = max(comps, key=lambda g: sum(panels.area[i] for i in g))
+    total = sum(panels.area) or 1.0
+    best = None
+    for comp in comps:
+        if comp == main or len(comp) != 1:
+            continue
+        i = comp[0]
+        if panels.area[i] / total >= MIN_PART:
+            continue
+        poly = panels.polys[i]
+        xs, ys = [p[0] for p in poly], [p[1] for p in poly]
+        w, h = max(xs) - min(xs), max(ys) - min(ys)
+        if min(w, h) < 5.0 or max(w, h) < 2.5 * min(w, h):
+            continue
+        if any(_pt_in_poly(panels.centroid[i], panels.polys[j]) for j in main):
+            continue
+        for ca, cb in _poly_edges(poly):
+            clen = math.hypot(cb[0] - ca[0], cb[1] - ca[1])
+            if clen < 0.8 * max(w, h):
+                continue
+            for j in main:
+                for ba, bb in _poly_edges(panels.polys[j]):
+                    overlap = _edge_overlap(ca, cb, ba, bb)
+                    if overlap is None:
+                        continue
+                    blen = math.hypot(bb[0] - ba[0], bb[1] - ba[1]) or 1.0
+                    gap = max(abs((ca[0] - ba[0]) * (bb[1] - ba[1]) -
+                                  (ca[1] - ba[1]) * (bb[0] - ba[0])),
+                              abs((cb[0] - ba[0]) * (bb[1] - ba[1]) -
+                                  (cb[1] - ba[1]) * (bb[0] - ba[0]))) / blen
+                    score = gap + (1.0 - overlap)
+                    if best is None or score < best[0]:
+                        best = (score, i, j, ca, cb, ba, bb)
+    return best
+
+
+def _snap_glue_edge(segments, ca, cb, ba, bb):
+    vx, vy = cb[0] - ca[0], cb[1] - ca[1]
+    l2 = vx * vx + vy * vy
+    if l2 < 1e-9:
+        return segments, False
+    wx, wy = bb[0] - ba[0], bb[1] - ba[1]
+    w2 = wx * wx + wy * wy
+    bak = (int(round(ba[0] * _Q)), int(round(ba[1] * _Q)))
+    bbk = (int(round(bb[0] * _Q)), int(round(bb[1] * _Q)))
+    dx, dy = bbk[0] - bak[0], bbk[1] - bak[1]
+    steps = math.gcd(abs(dx), abs(dy)) or 1
+    sx, sy = dx // steps, dy // steps
+
+    def project(p):
+        t = ((p[0] - ba[0]) * wx + (p[1] - ba[1]) * wy) / w2
+        k = max(0, min(steps, int(round(t * steps))))
+        return ((bak[0] + k * sx) / _Q, (bak[1] + k * sy) / _Q)
+
+    na, nb = project(ca), project(cb)
+    out, template = [], None
+    for s in segments:
+        if getattr(s, 'kind', 'cut') != 'cut':
+            out.append(s)
+            continue
+        p, q = (s.x1, s.y1), (s.x2, s.y2)
+        t1 = ((p[0] - ca[0]) * vx + (p[1] - ca[1]) * vy) / l2
+        t2 = ((q[0] - ca[0]) * vx + (q[1] - ca[1]) * vy) / l2
+        perp = max(abs((p[0] - ca[0]) * vy - (p[1] - ca[1]) * vx),
+                   abs((q[0] - ca[0]) * vy - (q[1] - ca[1]) * vx)) / math.sqrt(l2)
+        lo, hi = max(0.0, min(t1, t2)), min(1.0, max(t1, t2))
+        if perp > 0.05 or hi <= lo:
+            moved = None
+            p1, q1 = p, q
+            if math.hypot(p[0] - ca[0], p[1] - ca[1]) <= 0.02:
+                p1 = na
+            elif math.hypot(p[0] - cb[0], p[1] - cb[1]) <= 0.02:
+                p1 = nb
+            if math.hypot(q[0] - ca[0], q[1] - ca[1]) <= 0.02:
+                q1 = na
+            elif math.hypot(q[0] - cb[0], q[1] - cb[1]) <= 0.02:
+                q1 = nb
+            if p1 != p or q1 != q:
+                moved = copy.copy(s)
+                moved.x1, moved.y1 = p1
+                moved.x2, moved.y2 = q1
+            out.append(moved if moved is not None else s)
+            continue
+        template = template or s
+        if lo > 1e-6:
+            part = copy.copy(s)
+            part.x1, part.y1 = ca
+            part.x2, part.y2 = (ca[0] + lo * vx, ca[1] + lo * vy)
+            out.append(part)
+        if hi < 1.0 - 1e-6:
+            part = copy.copy(s)
+            part.x1, part.y1 = (ca[0] + hi * vx, ca[1] + hi * vy)
+            part.x2, part.y2 = cb
+            out.append(part)
+    if template is None:
+        return segments, False
+    glue = copy.copy(template)
+    glue.x1, glue.y1 = na
+    glue.x2, glue.y2 = nb
+    glue.kind = GLUE_CREASE
+    out.append(glue)
+    return out, True
+
+
+def attach_glue_flaps(segments):
+    """把盒外独立粘口吸附到盒身，并改成 180° 内折铰链。"""
+    segs = list(segments or [])
+    added = 0
+    for _ in range(8):
+        hit = _find_glue_flap(build_panels(segs))
+        if hit is None:
+            break
+        _score, _i, _j, ca, cb, ba, bb = hit
+        segs, changed = _snap_glue_edge(segs, ca, cb, ba, bb)
+        if not changed:
+            break
+        added += 1
+    return segs, added
 
 
 # ── 折叠 ──────────────────────────────────────────────
@@ -308,9 +517,11 @@ def _fold_from(panels, root, th, mult=None):
     错开折叠是为了动画好看：面板成串一起转时，链尾的面板会甩到盒子外面老远。
     """
     links = {}
+    glue_creases = getattr(panels, 'glue_creases', set())
     for (ka, kb), i, j in panels.creases:
-        links.setdefault(i, []).append((j, ka, kb))
-        links.setdefault(j, []).append((i, ka, kb))
+        glue = (ka, kb) in glue_creases or (kb, ka) in glue_creases
+        links.setdefault(i, []).append((j, ka, kb, glue))
+        links.setdefault(j, []).append((i, ka, kb, glue))
 
     xf = {root: (IDENT, (0.0, 0.0, 0.0))}
     depth = {root: 0}
@@ -318,7 +529,7 @@ def _fold_from(panels, root, th, mult=None):
     while queue:
         cur = queue.pop(0)
         m, t = xf[cur]
-        for nb, ka, kb in links.get(cur, ()):
+        for nb, ka, kb, glue in links.get(cur, ()):
             if nb in xf:
                 continue
             # 压痕在父级边界上的方向（半边归属就是父级看到的朝向）
@@ -332,7 +543,8 @@ def _fold_from(panels, root, th, mult=None):
                 continue
             d = depth[cur] + 1
             f = 1.0 if mult is None else mult(d)
-            rm = _rot_axis(axis, FOLD_SIGN * th * f)
+            turn = math.pi if glue else th
+            rm = _rot_axis(axis, FOLD_SIGN * turn * f)
             a3 = p[0]
             rel = (t[0] - a3[0], t[1] - a3[1], t[2] - a3[2])
             rv = _mat_vec(rm, rel)
@@ -353,7 +565,7 @@ def _fold_from(panels, root, th, mult=None):
     hinges = []
     for i in order:
         m, t = xf[i]
-        for nb, ka, kb in links.get(i, ()):
+        for nb, ka, kb, _glue in links.get(i, ()):
             if nb not in xf:
                 continue
             for k in (ka, kb):
@@ -365,14 +577,20 @@ def _fold_from(panels, root, th, mult=None):
     return faces, lines, len(order), order
 
 
-def _pick_root(panels):
+def _pick_root(panels, stand=None):
     """底面不能取"面积最大"：托盘那圈墙板连成一张、面积比底大，取它整盘就立起来了。
 
     真正该当底的是「折完最像个盒子」的那块：把候选底各折一遍，取包围盒体积最小的。
     纸盒的底一定让成品最紧凑——折错（墙连成一张被折起来）体积会明显变大。
+
+    stand 给出盒高：体积一样紧凑时，优先取「折完竖直方向正好是盒高」的那块当底，
+    盒子才是立着的。锁底盒这类盒型，墙面比底面大，不给这个提示就会拿墙当底，
+    整个盒子躺倒，图案也跟着倒 90°。
     """
+    if stand is None:
+        stand = getattr(panels, 'stand', None)
     cached = getattr(panels, '_root', None)
-    if cached is not None:
+    if cached is not None and getattr(panels, '_root_stand', None) == stand:
         return cached
     n = len(panels)
     cands = sorted(range(n), key=lambda i: panels.area[i], reverse=True)[:8]
@@ -385,12 +603,15 @@ def _pick_root(panels):
         dx, dy, dz = max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)
         vol = dx * dy * dz
         # 一级：体积越小越对（折错的话面板会互相穿插、体积明显变大）；
-        # 二级：底面越大越自然（同一个盒子从不同面板折起体积一样，取"坐着最稳"那个朝向）。
+        # 二级：给定了盒高就优先立着（竖直方向 ≈ 盒高）；
+        # 三级：底面越大越自然（同一个盒子从不同面板折起体积一样，取"坐着最稳"那个朝向）。
         # 体积量化到 1cm³ 级，避免浮点噪声把同分的判成不同分。
-        score = (round(vol / 1000.0, 1), -round(dx * dy, 1), -got)
+        upright = round(abs(dz - stand), 1) if stand else 0.0
+        score = (round(vol / 1000.0, 1), upright, -round(dx * dy, 1), -got)
         if best_score is None or score < best_score:
             best, best_score = r, score
     panels._root = best
+    panels._root_stand = stand
     return best
 
 
@@ -434,9 +655,11 @@ def _sub_panels(panels, idx):
     sub = Panels([panels.polys[i] for i in idx],
                  [panels.keys[i] for i in idx],
                  [((ka, kb), pos[i], pos[j]) for (ka, kb), i, j in panels.creases
-                  if i in pos and j in pos])
+                  if i in pos and j in pos],
+                 set(getattr(panels, 'glue_creases', set())))
     owner = getattr(panels, 'owner', {})
     sub.owner = {(ka, kb): pos[v] for (ka, kb), v in owner.items() if v in pos}
+    sub.stand = getattr(panels, 'stand', None)
     return sub
 
 
@@ -458,10 +681,12 @@ def fold(panels, angle=90.0, stagger=0.0, with_index=False):
 
     th = math.radians(max(0.0, min(90.0, angle)))
     comps = components(panels)
-    multi = len(comps) > 1
     faces, lines, order = [], [], []
     for comp in comps:
-        sub = _sub_panels(panels, comp) if multi else panels
+        # 永远走 _sub_panels：只有一块纸件时也可能有被 components() 丢掉的小碎屑
+        # （开窗废料、刀线重描出的窄条），直接在原 panels 上折会让 order 的下标
+        # 超出这块纸件的范围。
+        sub = _sub_panels(panels, comp)
         root = _pick_root(sub)
         mult = None
         if stagger > 0 and th < math.radians(90.0):
@@ -481,6 +706,54 @@ def fold(panels, angle=90.0, stagger=0.0, with_index=False):
     if with_index:
         return faces, lines, order
     return faces, lines
+
+
+def _pt_in_poly(pt, poly):
+    x, y = pt
+    c = False
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if (y1 > y) != (y2 > y):
+            if x < (x2 - x1) * (y - y1) / ((y2 - y1) or 1e-12) + x1:
+                c = not c
+    return c
+
+
+def panel_lines(panels, segments):
+    """把刀版的每一段分派到它所在的面板上 → {面板序号: [((x1,y1),(x2,y2),类型)]}。
+
+    3D 预览要把刀线画在折起来的面上，所以得知道每条线属于哪块面板。面板是沿压痕
+    切出来的，裁切线和压痕线本来就是面板的边：先查半边归属表（owner）——一条边
+    归哪块面板走；两边都查不到（画在面板中间、不构成任何面的线，比如糊口上胶区、
+    撕拉线）就按中点落在哪块面板里算。
+
+    用 arrange() 整理过的边而不是原始线段：一条压痕常常横跨好几块面板，原始线段
+    不切开就整条挂到一块面板上，折起来会戳出盒外。
+    """
+    out = {}
+    owner = getattr(panels, 'owner', {})
+    for ka, kb, kind in arrange(segments):
+        a = (ka[0] / _Q, ka[1] / _Q)
+        b = (kb[0] / _Q, kb[1] / _Q)
+        pids = {owner.get((ka, kb)), owner.get((kb, ka))}
+        pids.discard(None)
+        if not pids:
+            mid = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
+            pids = {i for i, poly in enumerate(panels.polys) if _pt_in_poly(mid, poly)}
+        for pid in pids:
+            out.setdefault(pid, []).append((a, b, 'crease' if kind == GLUE_CREASE else kind))
+    for s in segments or []:
+        if getattr(s, 'kind', 'cut') != LINE_GLUE:
+            continue
+        a, b = (s.x1, s.y1), (s.x2, s.y2)
+        mid = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
+        for pid, poly in enumerate(panels.polys):
+            if _pt_in_poly(mid, poly):
+                out.setdefault(pid, []).append((a, b, LINE_GLUE))
+                break
+    return out
 
 
 def fold_dieline(dieline, angle=90.0):

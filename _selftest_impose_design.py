@@ -478,7 +478,26 @@ assert (pb.dx, pb.dy, pb.w, pb.h, rot_angle(pb), bool(pb.flip)) == b0, '转不�
 assert '放不下' in rb._toast_text, '转不下必须明确提示，实际提示=%r' % rb._toast_text
 assert len(rb._undo) == 0, '失败的旋转不许留空撤销记录：%d' % len(rb._undo)
 
-# (c) avoid=False 保留旧行为（原地转、允许重叠）——纯几何/老用法
+# (c) 盒位已被拖到纸张外：旋转不应再被可印刷区边界拦住，原地转且不能压到别的盒位
+_bx0, _by0, _bx1, _by1 = rb._printable_bounds()
+pb.dx = _bx1 + 40.0 - pb.x
+pb.dy = 0.0
+_out_state = (pb.dx, pb.dy, pb.w, pb.h, rot_angle(pb), bool(pb.flip))
+_out_w, _out_h = pb.w, pb.h
+_out_center = (pb.rx + pb.w / 2, pb.ry + pb.h / 2)
+assert rb.rotate_selected(1) == 1, '纸张外的盒位也应能旋转'
+assert rot_angle(pb) == 90 and (pb.w, pb.h) == (_out_h, _out_w), '纸张外旋转后角度与宽高应正确'
+assert abs(pb.rx + pb.w / 2 - _out_center[0]) < 0.01 and \
+    abs(pb.ry + pb.h / 2 - _out_center[1]) < 0.01, '纸张外旋转应保持中心不变'
+assert _overlap_ids(_rb) == [], '纸张外旋转也不能压到其他盒位：%r' % (_overlap_ids(_rb),)
+rb.undo()
+assert (pb.dx, pb.dy, pb.w, pb.h, rot_angle(pb), bool(pb.flip)) == _out_state, \
+    '纸张外旋转也应可撤销'
+pb.dx, pb.dy = b0[:2]
+rb.selection = [0]
+rb.selected = 0
+
+# (d) avoid=False 保留旧行为（原地转、允许重叠）——纯几何/老用法
 assert rb.rotate_selected(1, avoid=False) == 1
 assert rot_angle(pb) == 90 and _overlap_ids(_rb) != [], 'avoid=False 应原地转、允许重叠'
 rb.undo()

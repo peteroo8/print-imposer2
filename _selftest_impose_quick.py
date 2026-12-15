@@ -23,6 +23,7 @@ p = w.impose
 
 assert not p.btn_adv.isChecked(), '高级选项默认不应展开'
 assert p.adv_panel.isHidden(), '高级选项默认应隐藏，不特意体现'
+assert p.ed_pw.isVisible() and p.ed_ph.isVisible(), '特殊纸张宽高应在快速出图区直接可见'
 
 # 默认联动制版页：打开拼版页就已按制版页当前盒型排好（不联动是旧行为，曾被用户指出「没有做到联动」）
 assert p.chk_use_plate.isChecked(), '默认应勾选「跟随制版页盒型」'
@@ -44,6 +45,28 @@ assert p.result is not None, '点击生成后应产生拼版结果'
 assert abs(p._dieline.width - 200) < 1e-6, '产品长未驱动刀版宽度'
 assert abs(p._dieline.height - 120) < 1e-6, '产品宽未驱动刀版高度'
 print('[PASS] 产品 200x120mm -> 直接生成拼版图，刀版尺寸正确')
+
+# ── 快速矩形刀版没有插拼收益时，一键按钮也要清掉手工散排并明确说明 ──
+p.arrange.setCurrentText('普通排法')
+p.btn_quick.click()
+app.processEvents()
+_quick_expected = [(q.x, q.y, q.w, q.h, q.rotated, q.flip)
+                   for q in p.result.placements]
+for _i, _q in enumerate(p.result.placements):
+    _q.dx, _q.dy = 30.0 + _i, -20.0 - _i
+p.btn_nest.click()
+app.processEvents()
+assert all(q.dx == 0 and q.dy == 0 for q in p.result.placements), \
+    '无插拼收益时一键按钮也应恢复自动位置，实际 %r' % [(q.dx, q.dy) for q in p.result.placements]
+assert [(q.x, q.y, q.w, q.h, q.rotated, q.flip) for q in p.result.placements] == _quick_expected, \
+    '无插拼收益时应恢复普通自动网格'
+assert not p.result.params.get('nest'), '矩形刀版无收益时不应伪造插拼结果'
+assert '插拼没有多放' in p.summary.text(), '无收益时必须明确说明：%s' % p.summary.text()
+assert '已恢复普通自动排布' in p.sel_label.text(), '无收益时也应明确反馈已清除手工散排'
+p.arrange.setCurrentText('普通排法')
+p.calc()
+app.processEvents()
+print('[PASS] 一键插拼混拼：无收益时清除手工散排并明确说明')
 
 p.btn_adv.setChecked(True)
 app.processEvents()
@@ -100,6 +123,32 @@ assert abs(per_val - sheet_area / max(1, p.result.count)) < 2e-3, \
     'A3 单件用纸 %s m² 与 纸面积/每版个数(%.3f) 不符' % (per_txt, sheet_area / max(1, p.result.count))
 print('[PASS] 放数参与张数；比选表与「需用纸张」数字一致；单件用纸 = 纸面积÷每版个数')
 
+# ── 同版重排必须保留单个盒位的手动旋转，不能一点重新拼版就回正 ──
+from ui.impose_canvas import rot_angle  # noqa: E402
+
+p.paper.setCurrentText('大度全张')
+p.ed_cols.setText('2')
+p.ed_rows.setText('2')
+p.btn_calc.click()
+app.processEvents()
+_rot_pl = p.result.placements[0]
+_rot_before = rot_angle(_rot_pl)
+p.canvas.selection = [0]
+p.canvas.selected = 0
+assert p.canvas.rotate_selected(1) == 1, '应先能手动旋转一个盒位'
+_rot_state = (rot_angle(_rot_pl), _rot_pl.w, _rot_pl.h, _rot_pl.dx, _rot_pl.dy)
+assert _rot_state[0] != _rot_before, '手动旋转应改变盒位角度'
+p.btn_calc.click()
+app.processEvents()
+_rot_after_pl = p.result.placements[0]
+_rot_after = (rot_angle(_rot_after_pl), _rot_after_pl.w, _rot_after_pl.h,
+              _rot_after_pl.dx, _rot_after_pl.dy)
+assert _rot_after == _rot_state, \
+    '同版重新拼版后手动旋转被重置：%r → %r' % (_rot_state, _rot_after)
+p.ed_cols.clear()
+p.ed_rows.clear()
+print('[PASS] 同版重排保留手动旋转角度、宽高与位置')
+
 # ── 纸面积：大版留白要说清「每个盒子摊多少纸」，并给出真的更省的纸 ──
 import re  # noqa: E402
 from core.impose import PAPERS as _PAPERS  # noqa: E402
@@ -153,18 +202,19 @@ app.processEvents()
 _per_before = p.result.sheet_w * p.result.sheet_h / max(1, len(p.result.active()))
 _cnt_before = len(p.result.active())
 _cheap_name = p._paper_hint(p.result).split('换「')[1].split('」')[0]
+_expected_paper = '自定义…' if _cheap_name.startswith('自定义最小') else _cheap_name
 p.btn_cheap.click()
 app.processEvents()
-assert p.paper.currentText() == _cheap_name, \
+assert p.paper.currentText() == _expected_paper, \
     '「换最省纸」应换成摘要推荐的那张 %s，实际 %s' % (_cheap_name, p.paper.currentText())
 _per_after = p.result.sheet_w * p.result.sheet_h / max(1, len(p.result.active()))
 assert _per_after < _per_before * 0.97, \
     '换最省纸后单件用纸没降下来：%.3f → %.3f' % (_per_before, _per_after)
-assert len(p.result.active()) > _cnt_before, '换到更省的大纸后每版个数应变多'
+assert len(p.result.active()) >= _cnt_before, '换最省纸后每版个数不能减少'
 assert '已是能上机最省的纸' in p.summary.text(), '换成最省纸后应说明「已是最省」：%s' % p.summary.text()
 p.btn_cheap.click()          # 幂等：已经最省时再点不能乱换
 app.processEvents()
-assert p.paper.currentText() == _cheap_name, '已经最省时再点「换最省纸」不该换纸'
+assert p.paper.currentText() == _expected_paper, '已经最省时再点「换最省纸」不该换纸'
 assert '已经是最省' in p.summary.text(), '再点应说明「已经是最省」，不能空转：%s' % p.summary.text()
 print('[PASS] 一键换最省纸：正度四开 %d 个/版 单件 %.3f → %s %d 个/版 单件 %.3f'
       % (_cnt_before, _per_before / 1e6, _cheap_name, len(p.result.active()), _per_after / 1e6))
@@ -217,6 +267,20 @@ assert p.result is not None and len(p.result.active()) == _cnt_before, '填回�
 print('[PASS] 自定义纸：大度四开 %d 个/版 单件 %.3f → 裁到 %s×%s 单件 %.3f（省 %.0f%%）'
       % (_cnt_before, _per_std / 1e6, _w_txt, _h_txt, _per_min / 1e6,
          (1 - _per_min / _per_std) * 100))
+
+# 换最省纸不能只比较标准纸：自定义纸已经比标准纸省，但继续裁到最小还能再省。
+p.ed_pw.setText('420')
+p.ed_ph.setText('400')
+app.processEvents()
+assert p.result is not None and p.result.count == 1
+_per_before_cheap = p.result.sheet_w * p.result.sheet_h
+p.btn_cheap.click()
+app.processEvents()
+assert p.paper.currentText() == '自定义…', '最小候选是特殊纸时仍应保持自定义纸'
+assert (p.result.sheet_w, p.result.sheet_h) == (406, 387), \
+    '换最省纸应把 420×400 自定义纸裁到 406×387，实际 %s×%s' % (p.result.sheet_w, p.result.sheet_h)
+assert p.result.sheet_w * p.result.sheet_h < _per_before_cheap, '换最省纸后单件用纸应下降'
+print('[PASS] 换最省纸：自定义纸也参与比较，并自动采用最小特殊纸候选')
 
 p.press.setCurrentText('不限')
 p.ed_prod_w.setText('200')
@@ -271,6 +335,53 @@ assert p.result is None, '260 宽放不进 A4，不应给出排布结果'
 assert '放不进' in p.summary.text(), '放不下时应在界面明说：%s' % p.summary.text()
 assert p.stat_slots_val.text() == '—', '放不下时统计卡应显示 —，而不是上一次的旧数字'
 print('[PASS] 产品放不下纸张：界面明确提示，统计卡不残留旧数字')
+
+# 用户实测：967×438 纸看似比 947.05×418.18 产品大，但扣出血/边距/叼口后放不下。
+# 提示必须把真实可印刷区和最小用纸算给用户看，不能只报纸张外形。
+p.ed_bleed.setText('3')
+p.ed_gutter.setText('3')
+p.ed_margin.setText('8')
+p.ed_gripper.setText('12')
+p.cb_gripper.setCurrentText('下')
+p.paper.setCurrentText('自定义…')
+p.ed_pw.setText('967')
+p.ed_ph.setText('438')
+p.ed_prod_w.setText('947.05')
+p.ed_prod_h.setText('418.18')
+app.processEvents()
+assert p.result is None, '当前参数下 947.05×418.18 不应排进 967×438 纸'
+_fit_msg = p.summary.text()
+assert '加四边 3 mm 出血后需 953.05×424.18 mm' in _fit_msg, _fit_msg
+assert '可印刷区只有 951×410 mm' in _fit_msg, _fit_msg
+assert '下边叼口 12 mm' in _fit_msg, _fit_msg
+assert '969.05×452.18 mm' in _fit_msg, _fit_msg
+assert '自动旋转也放不下' in _fit_msg, _fit_msg
+assert '四边统一边距最多约 0.91 mm' in _fit_msg, _fit_msg
+assert '若叼口可为 0，四边统一边距最多约 6.91 mm' in _fit_msg, _fit_msg
+p.ed_margin.setText('0')
+p.ed_gripper.setText('0')
+app.processEvents()
+assert p.result is not None and p.result.count == 1, '去掉边距和叼口后应能放下 1 个'
+p.ed_margin.setText('8')
+p.ed_gripper.setText('12')
+app.processEvents()
+print('[PASS] 放不下提示：含出血尺寸、可印刷区、边距/叼口和最小纸张均计算正确')
+
+# 标准对开不是万能的：产品长边 953.05mm 已超过大度对开最长边 889mm。
+# 全张能放下，但特殊采购纸只要尺寸足够，不应被强制换成全张。
+for _name in ('正度对开', '大度对开'):
+    p.paper.setCurrentText(_name)
+    app.processEvents()
+    assert p.result is None, '%s 放不下 947.05×418.18 产品' % _name
+    assert '即使边距和叼口都为 0' in p.summary.text(), p.summary.text()
+for _name, _count in (('正度全张', 1), ('大度全张', 2)):
+    p.paper.setCurrentText(_name)
+    app.processEvents()
+    assert p.result is not None and p.result.count == _count, \
+        '%s 应能放下 %d 个，实际 %s' % (_name, _count, p.result.count if p.result else None)
+p.paper.setCurrentText('A4')
+app.processEvents()
+print('[PASS] 标准纸：正度/大度对开确实放不下；正度全张 1 个、大度全张 2 个')
 
 # ── 极端参数不卡死（假死回归：负刀缝曾让格位趋近 0、行列数爆炸，界面线程卡死「未响应」）──
 import time as _t

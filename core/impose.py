@@ -344,8 +344,8 @@ def nested_layout(segments, sheet_w, sheet_h, bleed=3, gutter=3,
 def overlap_pairs(result, tol=0.05, only=None):
     """互相压住的盒位对 [(i, j)]（只比格位矩形，相贴不算压）。
 
-    插拼排法相邻行按设计会咬合、格位矩形必然重叠，调用方要自行跳过（看 params['nest']）。
-    only 给定时只查这些下标与其他盒位（拖动落点校验用），返回的对里第一个下标属于 only。
+    插拼相邻行的格位矩形按设计会咬合，不能用这项判断插拼碰撞。
+    only 给定时只查这些下标与其他盒位（拖动落点校验用）。
     """
     if result is None:
         return []
@@ -364,11 +364,99 @@ def overlap_pairs(result, tol=0.05, only=None):
     return out
 
 
-def preflight(result):
+def _point_seg_dist(px, py, x1, y1, x2, y2):
+    dx, dy = x2 - x1, y2 - y1
+    length2 = dx * dx + dy * dy
+    if length2 <= 1e-12:
+        return math.hypot(px - x1, py - y1)
+    t = ((px - x1) * dx + (py - y1) * dy) / length2
+    t = max(0.0, min(1.0, t))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _seg_dist(a, b):
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+
+    def orient(px, py, qx, qy, rx, ry):
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+
+    def on_segment(px, py, qx, qy, rx, ry):
+        return min(px, qx) - 1e-9 <= rx <= max(px, qx) + 1e-9 and \
+            min(py, qy) - 1e-9 <= ry <= max(py, qy) + 1e-9
+
+    o1 = orient(ax1, ay1, ax2, ay2, bx1, by1)
+    o2 = orient(ax1, ay1, ax2, ay2, bx2, by2)
+    o3 = orient(bx1, by1, bx2, by2, ax1, ay1)
+    o4 = orient(bx1, by1, bx2, by2, ax2, ay2)
+    eps = 1e-9
+    if abs(o1) <= eps and on_segment(ax1, ay1, ax2, ay2, bx1, by1):
+        return 0.0
+    if abs(o2) <= eps and on_segment(ax1, ay1, ax2, ay2, bx2, by2):
+        return 0.0
+    if abs(o3) <= eps and on_segment(bx1, by1, bx2, by2, ax1, ay1):
+        return 0.0
+    if abs(o4) <= eps and on_segment(bx1, by1, bx2, by2, ax2, ay2):
+        return 0.0
+    if ((o1 > eps) != (o2 > eps)) and ((o3 > eps) != (o4 > eps)):
+        return 0.0
+    return min(_point_seg_dist(ax1, ay1, bx1, by1, bx2, by2),
+               _point_seg_dist(ax2, ay2, bx1, by1, bx2, by2),
+               _point_seg_dist(bx1, by1, ax1, ay1, ax2, ay2),
+               _point_seg_dist(bx2, by2, ax1, ay1, ax2, ay2))
+
+
+def segment_collision_pairs(result, segments, origin=(0.0, 0.0), clearance=None,
+                            only=None, tol=0.01):
+    """按实际刀线间距返回碰撞盒位对 [(i, j)]。
+
+    插拼格位矩形会重叠，只有刀线间距小于 clearance 才算碰撞；零距离相叠始终算碰撞。
+    only 给定时只查这些下标与其他盒位（拖动落点校验用）。
+    """
+    if result is None or not segments:
+        return []
+    if clearance is None:
+        clearance = result.params.get('gutter', 0.0)
+    clearance = max(0.0, float(clearance or 0.0))
+    act = [(i, p) for i, p in enumerate(result.placements) if not p.removed]
+    want = set(only) if only is not None else None
+    cache = {}
+
+    def placed(i):
+        if i not in cache:
+            cache[i] = placed_segments(result, segments, i, origin)
+        return cache[i]
+
+    out = []
+    for a in range(len(act)):
+        i, p = act[a]
+        for b in range(a + 1, len(act)):
+            j, q = act[b]
+            if want is not None and i not in want and j not in want:
+                continue
+            if p.rx > q.rx + q.w + clearance + tol or q.rx > p.rx + p.w + clearance + tol or \
+                    p.ry > q.ry + q.h + clearance + tol or q.ry > p.ry + p.h + clearance + tol:
+                continue
+            hit = False
+            for sa in placed(i):
+                for sb in placed(j):
+                    dist = _seg_dist(sa[:4], sb[:4])
+                    if dist <= tol or dist + tol < clearance:
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                out.append((i, j))
+    return out
+
+
+def preflight(result, segments=None, origin=(0.0, 0.0)):
     """出片前检查。返回 (errors, notes)。
 
     errors：会出废品的——盒位超出可印刷区（进叼口、出边距、手动行列过多、微调出纸）、
             盒位互相压住（两套刀线叠在一起，模切必废）、没有有效盒位。
+    segments/origin：插拼必须传当前刀线和最小角点，才能区分自动咬合与手工压位。
     notes ：提醒——利用率偏低等。导出前应把 errors 给用户看。
     """
     if result is None:
@@ -405,13 +493,16 @@ def preflight(result):
                 len(gripper_ids), {'top': '上', 'bottom': '下', 'left': '左', 'right': '右'}.get(edge, '下'), gripper)
         errors.append(msg)
 
-    # 盒位互相压住：两套刀线叠在一处，模切和印刷都会废。插拼行按设计咬合，跳过这项。
-    if not prm.get('nest'):
+    # 盒位互相压住：两套刀线叠在一处，模切和印刷都会废。插拼按实际刀线间距判断，避免把自动咬合误报为压位。
+    if prm.get('nest'):
+        pairs = segment_collision_pairs(result, segments, origin, clearance=prm.get('gutter', 0.0)) \
+            if segments else []
+    else:
         pairs = overlap_pairs(result)
-        if pairs:
-            head = '、'.join('%d↔%d' % (i + 1, j + 1) for i, j in pairs[:4])
-            errors.append('共 %d 对盒位互相压住（%s%s），两套刀线叠在一起，请挪开或点「清除所有手动微调」。'
-                          % (len(pairs), head, '…' if len(pairs) > 4 else ''))
+    if pairs:
+        head = '、'.join('%d↔%d' % (i + 1, j + 1) for i, j in pairs[:4])
+        errors.append('共 %d 对盒位互相压住（%s%s），两套刀线叠在一起，请挪开或点「清除所有手动微调」。'
+                      % (len(pairs), head, '…' if len(pairs) > 4 else ''))
 
     used = sum(p.w * p.h for p in active)
     if result.sheet_w * result.sheet_h > 0:

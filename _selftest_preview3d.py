@@ -17,6 +17,7 @@ app = QApplication.instance() or QApplication([])
 from core.dieline import KIND_LIST  # noqa: E402
 from core import fold3d  # noqa: E402
 from ui import preview3d as pv  # noqa: E402
+preview3d = pv  # 下面要用 _fold_segments（补角部肩线），与生产同源
 from ui.preview3d import BoxPreview, build_model, faces_for  # noqa: E402
 
 # ── 1. 全部盒型可建模：面片非空、坐标有限 ──
@@ -75,10 +76,15 @@ print('[PASS] 折叠几何：0° 平摊误差<1e-6 · 45° 已抬起 %.0f%% 高 
 # ── 4. 面板切分：压痕两侧必须切成两块（T 型接点、共线重叠都要能切） ──
 from core.dieline import box as _box  # noqa: E402
 _g = _box('tray', 120, 80, 60)      # 托盘四角的斜压痕端点落在刀线中间，是典型 T 型接点
-_pan = fold3d.build_panels(_g.segments)
+_pan_raw = fold3d.build_panels(_g.segments)
+_pan = fold3d.build_panels(preview3d._fold_segments(_g))
 assert len(_pan) >= 5, '托盘应切出 ≥5 块面板（底+四壁），实际 %d' % len(_pan)
 assert len(_pan.creases) >= 4, '托盘应有 ≥4 条压痕铰链，实际 %d' % len(_pan.creases)
 assert all(a > 0.1 for a in _pan.area), '面板面积不应为 0'
+# 角部肩线必须真的多切出 4 块：每侧壁两端各一块 45° 三角。少一块就说明补的线
+# 没落到位（端点悬空、切不开），托盘会退回「整条纸带当一块刚性面」的老毛病。
+assert len(_pan) == len(_pan_raw) + 4, (
+    '补 4 条肩线应多切出 4 块面板，实际 %d → %d' % (len(_pan_raw), len(_pan)))
 
 _g2 = _box('rsc', 200, 140, 90)
 _e = fold3d.arrange(_g2.segments)
@@ -159,10 +165,20 @@ w2.set_fold(0.0)
 assert len(w2._faces) >= 4, '平摊状态也要有面片'
 
 # 近似体盒型：滑杆应禁用（面板为 None）
+# 托盘族（tray/openbox/shelf）2026-12-14 修好了角部肩线，现在必须真折。
+# 这条以前写的是「应走近似体」——修复后必须反过来断，否则等于没修。
 m_tray = build_model('tray', 120, 80, 60)
-assert not m_tray['exact'] and m_tray['panels'] is None, '托盘这类应走近似体'
+assert m_tray['exact'] and m_tray['panels'] is not None, (
+    '托盘应能按刀版真折，实际 exact=%s why=%s'
+    % (m_tray['exact'], m_tray.get('why')))
+# 近似体盒型：滑杆应禁用（面板为 None）。用多件套盒——它在展开图上是并排两张纸，
+# 真折只能得到「两件各自立起」，成品要看插合后的样子，所以必须走装配近似。
+m_appr = build_model('drawer', 120, 80, 60)
+assert not m_appr['exact'] and m_appr['panels'] is None, (
+    '多件盒型（抽屉）应走装配近似，实际 exact=%s why=%s'
+    % (m_appr['exact'], m_appr.get('why')))
 w3 = BoxPreview()
-w3.set_model(m_tray)
+w3.set_model(m_appr)
 assert not w3.exact and w3.zoom == 1.0
 print('[PASS] 折叠滑杆：0%%→50%%→100%% 画面连续变化 · 近似体盒型自动禁用动画')
 
@@ -313,8 +329,15 @@ print('[PASS] 多件纸盒：抽屉盒切成 %d 件（%s）· 全部 %d 块画�
 # 从上方看是盒子的内壁，贴上去的客户图案整体镜像、文字倒置 —— 2026-12-07 用户
 # 报的就是这个。这条断言锁死"折向正面"，改方向会立刻红。
 _bad_dir = []
+_dir_n = 0
 for _k in KIND_LIST:
     _gg = box(_k, 120, 80, 60)
+    if getattr(_gg, 'wrap_sheet', False):
+        # 包面纸（书型盒糊面）不适用这条：它要折的是包边，包边必须越过另一片封面往里
+        # 包住灰板，一定会有几毫米落到 z<0。2026-12-14 修书脊断口后 book 从这里冒出来，
+        # 那不是折错方向，是这条断言原本只对"盒"成立。
+        continue
+    _dir_n += 1
     _pp = fold3d.build_panels(_gg.segments)
     if not len(_pp):
         continue
@@ -328,11 +351,12 @@ for _k in KIND_LIST:
 if _bad_dir:
     _bad.append('折叠方向错（应折向纸正面）：' + '；'.join(_bad_dir))
 else:
-    print('[PASS] 折叠方向：%d 种盒型全部折向纸的正面（z ≥ -3.5mm）' % len(KIND_LIST))
+    print('[PASS] 折叠方向：%d 种盒型全部折向纸的正面（z ≥ -3.5mm；包面纸类免检，'
+          '它的包边本来就要越过另一片封面）' % _dir_n)
 
 # ── 凹多边形三角化必须铺满 ──
-# 飞机盒顶盖是 10 个顶点的 L 形。用质心扇形时多边形里会留下一小块没有三角形
-# 覆盖，贴图案就露出底色（看着像缺个角）。耳切法必须 100% 铺满。
+# core.triangulate 是个通用小工具（耳切法）：飞机盒顶盖是 10 个顶点的 L 形，用质心
+# 扇形会跨过凹口、留下一小块没覆盖到。耳切法必须 100% 铺满。
 from core.triangulate import triangulate as _tri, signed_area as _sarea  # noqa: E402
 _defs = [
     ('L 形', [(0, 0), (60, 0), (60, 20), (20, 20), (20, 60), (0, 60)]),
@@ -356,78 +380,70 @@ for _nm, _poly in _defs:
     if len(_tris) != len(_poly) - 2:
         _bad.append('%s 三角形数 %d，应为 %d' % (_nm, len(_tris), len(_poly) - 2))
 
-# ── 贴图方向：看到纸背时不能把图案镜像 ──
-# 零厚度的纸只有一层，盖/底折 180° 后从外面看到的是纸背。若按同序贴图，图案会
-# 左右镜像、文字倒着。这条用「四象限色块」判定：屏幕矩形左上必须是图像左上那块。
-from PySide6.QtGui import QImage, QPainter  # noqa: E402
-from PySide6.QtCore import QRectF  # noqa: E402
-from PySide6.QtGui import QPolygonF  # noqa: E402
-from core.pdfart import Art  # noqa: E402
+# ── 刀线：折起来的每个面上都要画得出刀线，且不越出自己的面 ──
+# 3D 预览画的是「白盒 + 刀线」：面板边上的裁切线、压痕线跟着面板一起折。线是矢量
+# 的，不依赖任何图案坐标，所以不会像贴图那样取错面——但要保证每条线都落在自己
+# 那块面板的屏幕范围内，越界就说明面板和线的配对错了。
+_missing, _stray = [], []
+for _k in KIND_LIST:
+    _m = build_model(_k, 200.0, 140.0, 90.0)
+    if not _m.get('exact'):
+        continue
+    _pl = _m.get('plines') or {}
+    if not _pl:
+        _missing.append('%s 一条刀线都没分派到面板上' % _k)
+        continue
+    _v = BoxPreview()
+    _v._timer.stop()
+    _v._auto = False
+    _v.set_model(_m)
+    _v.set_fold(1.0)
+    _lay = _v.layout()
+    for _i in range(len(_v._faces)):
+        _ls = _v._face_lines(_i, _lay)
+        if not _ls:
+            continue
+        _poly = _lay['polys'][_i]
+        _x0 = min(q[0] for q in _poly) - 1.5
+        _x1 = max(q[0] for q in _poly) + 1.5
+        _y0 = min(q[1] for q in _poly) - 1.5
+        _y1 = max(q[1] for q in _poly) + 1.5
+        for _a, _b, _kind in _ls:
+            for _q in (_a, _b):
+                if not (_x0 <= _q.x() <= _x1 and _y0 <= _q.y() <= _y1):
+                    _stray.append('%s 第 %d 面有刀线跑出了这个面' % (_k, _i))
+                    break
+if _missing:
+    _bad.append('刀线没分派到面板：' + '；'.join(_missing[:6]))
+if _stray:
+    _bad.append('刀线越界：' + '；'.join(_stray[:6]))
 
+# 渲染出来确实能看到线：裁切线是深色，压痕线是蓝色
+_w = BoxPreview()
+_w._timer.stop()
+_w._auto = False
+_w.set_model(build_model('mailer', 200.0, 140.0, 90.0))
+_w.set_fold(1.0)
+_w.resize(520, 420)
+_w.show()
+app.processEvents()
+_img = _w.grab().toImage()
+_cut = _crease = 0
+for _y in range(0, _img.height(), 2):
+    for _x in range(0, _img.width(), 2):
+        _c = QColor(_img.pixel(_x, _y))
+        if _c.red() < 70 and _c.green() < 70 and _c.blue() < 80:
+            _cut += 1
+        elif _c.blue() > 150 and _c.red() < 110 and _c.green() < 170:
+            _crease += 1
+if _cut < 30:
+    _bad.append('画面上几乎找不到裁切线（深色像素 %d）' % _cut)
+if _crease < 30:
+    _bad.append('画面上几乎找不到压痕线（蓝色像素 %d）' % _crease)
+if not any('刀线' in x for x in _bad):
+    print('[PASS] 刀线：%d 种盒型的面板都带刀线且不越界 · 画面上裁切线 %d 点 / 压痕线 %d 点'
+          % (len(KIND_LIST), _cut, _crease))
 
-def _quad_img():
-    from PIL import Image
-    iw = ih = 120
-    im = Image.new('RGB', (iw, ih), (255, 255, 255))
-    px = im.load()
-    for y in range(ih):
-        for x in range(iw):
-            px[x, y] = ((220, 40, 40) if x < iw // 2 else (40, 170, 70)) if y < ih // 2 \
-                else ((40, 90, 220) if x < iw // 2 else (240, 200, 40))
-    return im
-
-
-class _FakePanels(object):
-    def __init__(self, poly):
-        self.polys = [poly]
-        self.area = [1.0]
-
-
-def _render_uv(poly_mm, scr):
-    im = _quad_img()
-    data = im.tobytes('raw', 'RGB')
-    qimg = QImage(data, im.width, im.height, im.width * 3, QImage.Format_RGB888).copy()
-    v = BoxPreview()
-    v._art = Art(im, 0.0, 0.0, 60.0, 60.0, 2.0, 50.8, 0, 'selftest')
-    v._art_img = qimg
-    v._art_ppm = 2.0
-    v._panels = _FakePanels(poly_mm)
-    v._order = [0]
-    v._tris = {}
-    canvas = QImage(200, 200, QImage.Format_RGB888)
-    canvas.fill(0)
-    p = QPainter(canvas)
-    v._paint_face_art(p, 0, QPolygonF([QPointF(x, y) for x, y in scr]))
-    p.end()
-    return canvas
-
-
-def _corner_name(canvas, x, y):
-    c = canvas.pixelColor(x, y)
-    r, g, b = c.red(), c.green(), c.blue()
-    if r > 180 and g < 110 and b < 110:
-        return '红'
-    if g > 130 and r < 110:
-        return '绿'
-    if b > 170:
-        return '蓝'
-    if r > 200 and g > 150 and b < 120:
-        return '黄'
-    return '?(%d,%d,%d)' % (r, g, b)
-
-
-# 正向：屏幕顶点顺序与展开图一致
-_ccw = [(10.0, 10.0), (50.0, 10.0), (50.0, 50.0), (10.0, 50.0)]
-_fwd = _render_uv(_ccw, [(50, 50), (150, 50), (150, 150), (50, 150)])
-# 反向：屏幕顶点顺序相反 —— 模拟「从背面看」，图案不能跟着镜像
-_rev = _render_uv(_ccw, [(50, 150), (150, 150), (150, 50), (50, 50)])
-for _nm, _cv in (('正面', _fwd), ('背面', _rev)):
-    _got = (_corner_name(_cv, 80, 80), _corner_name(_cv, 120, 80),
-            _corner_name(_cv, 80, 120), _corner_name(_cv, 120, 120))
-    if _got != ('红', '绿', '蓝', '黄'):
-        _bad.append('%s贴图方向错：左上/右上/左下/右下 = %s（应为 红/绿/蓝/黄）' % (_nm, _got))
-if not any('贴图方向错' in x for x in _bad):
-    print('[PASS] 贴图方向：正面与背面都正立（不再镜像），凹多边形 100%% 铺满')
 
 if _bad:
     print('[FAIL]')

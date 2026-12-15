@@ -54,6 +54,11 @@ class Dieline:
     params: dict = field(default_factory=dict)   # 本次解析使用的完整参数
     narrowed: list = field(default_factory=list)  # 被结构上限收窄的参数（构建器记录）
     issues: list = field(default_factory=list)    # 生成后自检结果，见 core.selfcheck
+    curved: bool = False                          # 含弧形压痕：刚性折叠表达不出弧度
+    curved_why: str = ''                          # 上面那条的具体原因（给界面显示）
+    flat_part: bool = False                       # 平面件：本身没有折线，靠插接装配
+    wrap_sheet: bool = False                      # 包面纸：不是盒子，合盖后是薄薄一片
+    shoulders: list = field(default_factory=list)  # 盘类角部肩线：只给 3D 折叠切片用，不进刀版
 
     @property
     def bounds(self):
@@ -513,8 +518,13 @@ def _end(g, xs, ye, s, spec, L=0.0):
             cx = (a + b) / 2
             if rad > 0.2:
                 run(cx - rad)
+                # 半圆拇指缺口 = 从壁边往里切掉的半圆（切口向内）。
+                # 原实现是 + s*rad*sin，弧线凸到纸边外侧 = 长出一个 8mm 半圆舌片，
+                # 而且没有压痕、折不动 —— 套筒壁高因此从 80 变成 96，折出来是
+                # 200×96×140 的怪盒（2026-12-14 的 sleeve 缺陷）。
                 _poly(g, [(cx + rad * math.cos(math.pi - math.pi * j / 8),
-                           ye + s * rad * math.sin(math.pi - math.pi * j / 8)) for j in range(9)],
+                           ye - s * rad * math.sin(math.pi - math.pi * j / 8))
+                          for j in range(9)],
                       close=False)
                 cur = cx + rad
         elif k == 'rect':
@@ -989,9 +999,13 @@ def _tray_panel(g, ox, oy, L, W, wh, cw, front_ratio=1.0):
     cw = _clamp(cw if cw > 0.5 else lim * 0.35, 1.0, max(1.0, lim))
     cwf = min(cw, wf * 0.9)
     c2, c2f, yf = cw / 2, cwf / 2, W + wf
+    # 四个角必须都是 45° 斜切。原来右下角是直角：从 (L+wf, yf) 直接水平退回
+    # (L+wf-cwf, yf)，缺 (L+wf, yf-cwf) 这个点。后果是轮廓左右不对称，右下角翼
+    # 无法与侧壁分开（被并进同一块面板），折起来侧壁多出一截——实测托盘盒
+    # 200×140×80 折成 200×280×80。
     _poly(g, [(ox - wh + cw, oy - wh), (ox + L + wh - cw, oy - wh),
               (ox + L + wh, oy - wh + cw), (ox + L + wh, oy),
-              (ox + L + wf, oy + W), (ox + L + wf, oy + yf),
+              (ox + L + wf, oy + W), (ox + L + wf, oy + yf - cwf),
               (ox + L + wf - cwf, oy + yf), (ox - wf + cwf, oy + yf),
               (ox - wf, oy + yf - cwf), (ox - wf, oy + W),
               (ox - wh, oy), (ox - wh, oy - wh + cw)], close=True)
@@ -1003,6 +1017,15 @@ def _tray_panel(g, ox, oy, L, W, wh, cw, front_ratio=1.0):
         (ox, oy, ox - wh + c2, oy - wh + c2), (ox + L, oy, ox + L + wh - c2, oy - wh + c2),
         (ox, oy + W, ox - wf + c2f, oy + yf - c2f), (ox + L, oy + W, ox + L + wf - c2f, oy + yf - c2f),
     ])
+    # 角部肩线：侧壁两端各连一块 45° 三角，三角与侧壁在轮廓上连续、中间没有压痕，
+    # 折叠器就把整条纸带当成一块刚性面折起来，两端三角竖到盒外——托盘 200×140×80
+    # 实测折出 200×260.8×80（=壁高140 + 两端三角各60.4）。
+    # 实物上这里不该有压痕（三角是沿 45° 线折的），所以只记在 g.shoulders 里，
+    # 由 3D 预览补进喂给折叠器的线段副本；导出刀版保持原样，车间核过的图不动。
+    g.shoulders += [
+        (ox - wh, oy, ox, oy), (ox + L, oy, ox + L + wh, oy),
+        (ox - wf, oy + W, ox, oy + W), (ox + L, oy + W, ox + L + wf, oy + W),
+    ]
     return wf, cw
 
 
@@ -1077,6 +1100,9 @@ def _insert(g, v):
               (c2 + slot / 2, y0 + ih / 2), (c2 - slot / 2, y0 + ih / 2),
               (c2 - slot / 2, y0 + ih), (0.0, y0 + ih)], close=True)
     g.notes.append('内托插卡：两片 %.1f 高 · 卡槽 %.1fmm(按纸厚) · 十字交叉装配' % (ih, slot))
+    # 两片都是平板、一条压痕都没有：它不是"盒"，是插接件。3D 不能按盒子折，
+    # 否则会显示成一个 200×140×80 的方盒（2026-12-14 的 insert 缺陷）。
+    g.flat_part = True
 
 
 def _book(g, v):
@@ -1101,8 +1127,21 @@ def _book(g, v):
     if tab > 0:
         cre.append((x3 + E, cy0, x3 + E, cy1))
     _creases(g, cre)
-    g.notes.append('书型盒糊面：书脊 %.1f · 包边 %.1f（四角裁切）%s'
+    # 上下包边条在书脊缝处断开（本函数注释里写着「需在书脊缝处断开」，但原来画成
+    # 一整条 408 长的连续条）。不断开的后果有两个，都是硬伤：
+    #   1) 车间糊盒时这条包边跨过书脊，封面根本合不上（纸要拉伸）;
+    #   2) 3D 折叠把包边条当成封面 B 的父级，绕过了书脊压痕，整张纸摊开成 408 长的
+    #      一张平板（2026-12-14 的 book 缺陷，折后 408×12×140）。
+    # 只在包边区（y<0 / y>W）下刀，书脊本身的压痕不动。
+    if sp > 0.5:
+        for xx in (x1, x2):
+            _add(g, xx, -E, xx, 0.0)
+            _add(g, xx, W, xx, W + E)
+    g.notes.append('书型盒糊面：书脊 %.1f · 包边 %.1f（四角裁切、书脊缝断开）%s'
                    % (sp, E, ' · 插舌 %.1f' % tab if tab > 0 else ''))
+    # 这是「包面纸」不是盒子：合盖后是薄薄一本（封面 L×W、书脊厚 sp），参数 H 与它无关。
+    # 3D 判据不能拿 (L,W,H) 去比，否则折对了也会被当成"尺寸对不上"退回近似体方盒。
+    g.wrap_sheet = True
 
 
 def _sleeve(self_g, v):
@@ -1156,6 +1195,10 @@ def _pillow(g, v):
         pts2 = _arc_pts((xa1, Y(fd2)), (xf1, Y(fd2)), s * 0.35 * fd2, 16)
         _poly(g, [(xa1, ye), (xa1, Y(fd2))] + pts2[1:-1] + [(xf1, Y(fd2)), (xf1, ye)], close=False)
         # 压痕：面板 0/2 弧压线 + 侧翼直压线
+        # 弧压线登记为「曲压痕」：折叠算法把每条压痕当直线轴绕转，弧线离散后每段
+        # 轴向都不同，绕同一符号旋转会折成自相矛盾的碎壳（实测 200×140×80 折成
+        # 484×427×200）。枕头盒本来就靠捏弧成型，刚性折叠表达不了，直说。
+        g.curved = True
         _poly(g, _arc_pts((xb0, ye), (xb1, ye), s * sa, 16), LINE_CREASE, close=False)
         _poly(g, _arc_pts((xa1, ye), (xf1, ye), s * sa, 16), LINE_CREASE, close=False)
         _creases(g, [(xb1, ye, xa1, ye), (xf1, ye, xs1, ye)])
@@ -1164,6 +1207,8 @@ def _pillow(g, v):
     end(H, 1)
     g.notes.append('枕头盒：封口翼深 %.1f/%.1f · 弧压线矢高 %.1f · 拇指缺口 r%.1f（0=不开）'
                    % (fd, fd2, sa, tr))
+    g.notes.append('注意：这个盒型的「宽」是侧折宽度，约等于成品鼓起厚度的 1.57 倍，'
+                   '不等于成品厚度')
 
 
 def _gable(g, v):
@@ -1253,6 +1298,12 @@ def _fries(g, v):
     _creases(g, [(x0, 0.0, x1, 0.0), (x1, 0.0, L, H)])
     g.notes.append('薯条盒：口 %.1f × 底 %.1f × 高 %.1f · 粘口 %.1f · 底片 %.1f 内折（靠侧壁压住）'
                    % (L, W, H, gw, bd))
+    # 这一片纸是「卷合」成型的：口 200 / 底 140 是卷起来之后的周长，不是两条直边。
+    # 刚性折叠（沿压痕转 90°）表达不出卷曲，硬折会把整片立成一堵墙加一条翘边的粘口
+    # （2026-12-14 的 fries 缺陷，折后 201.8×30.8×84.9）。走锥台近似体。
+    g.curved = True
+    g.curved_why = ('锥台单片面：整张纸卷合成型，口/底 200/140 是展开长度（卷起来变成周长），'
+                    '刚性折叠折不出曲面；3D 按四棱台近似，只看比例，尺寸请以展开图为准')
 
 
 def _cupholder(g, v):
@@ -1396,6 +1447,84 @@ def _takeout(g, v):
                       tf))
 
 
+def _flattop(g, v):
+    """平顶手提盒：管式盒身 + 前后两片满深平盖（后盖开提手孔、前盖开卡槽）+ 自动锁底。
+
+    顶部不是屋顶形（那是 gable 手提盒），而是前后板各一片深「宽」的平盖，折合后
+    完全重叠成平顶；两块侧板顶是短翼。底部是自动锁底：前后板各一片主翼，主翼右端
+    一条 45° 压痕分出糊胶三角，两块侧板是斜边侧翼。尺寸太小做不出锁底细节时，
+    底退化成平直矩形翼。
+    """
+    L, W, H = v['L'], v['W'], v['H']
+    xs = _body(g, v, lock_bottom=True)
+    x0, x1, x2, x3, x4 = xs
+
+    lid = _pk(g, v, 'lid_depth', W, 5.0, max(5.0, W), '≤宽')
+    cham = _pk(g, v, 'lid_chamfer', min(30.0, 0.1 * L), 0.0,
+               max(0.0, min(lid - 2.0, 0.45 * L)), '≤盖深-2 且 ≤0.45×长')
+    wing = _pk(g, v, 'wing_depth', 0.42 * W, 0.0, max(0.0, lid - 2.0), '≤盖深-2')
+    hl = _pk(g, v, 'handle_l', 0.38 * L, 0.0, max(0.0, L - 20.0), '≤长-20')
+    hw = _pk(g, v, 'hole_w', 0.2 * W, 0.0, max(0.0, lid - 20.0), '≤盖深-20')
+    sw = _pk(g, v, 'slot_w', 6.0, 0.0, 20.0, '≤20')
+    sh = _pk(g, v, 'slot_h', 20.0, 0.0, max(0.0, lid - 20.0), '≤盖深-20')
+    gap = 1.0                      # 相邻翻片之间的刀缝（每侧 1mm）
+
+    # ── 顶：两片满深平盖 + 两侧短翼，翻片之间补刀缝，外轮廓闭合成环 ──
+    top = [(x0, 0.0)]
+    for a, b, dep in ((x0, x1, lid), (x1, x2, wing), (x2, x3, lid), (x3, x4, wing)):
+        if dep < 1.0:
+            continue
+        ch = min(cham, 0.3 * dep, 0.3 * (b - a - 2 * gap))
+        A, B = a + gap, b - gap
+        top += [(A, 0.0), (A, -dep + ch), (A + ch, -dep), (B - ch, -dep),
+                (B, -dep + ch), (B, 0.0)]
+        _add(g, A, 0.0, B, 0.0, LINE_CREASE)
+    top.append((x4, 0.0))
+    _poly(g, top, close=False)
+
+    if hl >= 10.0 and hw >= 4.0:                    # 后盖中央提手孔
+        cx, cy = (x2 + x3) / 2.0, -0.515 * lid
+        _round_rect(g, cx - hl / 2.0, cy - hw / 2.0, hl, hw,
+                    min(0.35 * hw, 10.0), LINE_CUT)
+    if sw >= 2.5 and sh >= 6.0:                     # 前盖两个卡槽（卡住后盖提手片）
+        cx, cy = (x0 + x1) / 2.0, -0.515 * lid
+        for sgn in (-1.0, 1.0):
+            sx = cx + sgn * 0.18 * L
+            _round_rect(g, sx - sw / 2.0, cy - sh / 2.0, sw, sh, sw / 2.0, LINE_CUT)
+
+    # ── 底：自动锁底 ──
+    detailed = L >= 80.0 and W >= 50.0
+    if detailed:
+        d1, d2 = 0.63 * W, 0.50 * W
+        bot = [(x0, H)]
+        for a, b, major in ((x0, x1, True), (x1, x2, False), (x2, x3, True), (x3, x4, False)):
+            P = b - a
+            if major:
+                pts = [(a, H), (a + 0.056 * P, H + d1), (a + 0.298 * P, H + d1),
+                       (a + 0.298 * P, H + d2), (a + 0.731 * P, H + d2),
+                       (a + 0.798 * P, H + d1), (b - 0.048 * P, H + d1),
+                       (b - 0.015 * P, H + d1 - 0.063 * W), (b - 0.015 * P, H + 0.067 * W),
+                       (b - 0.026 * P, H + 0.043 * W), (b - 0.005 * P, H)]
+                _add(g, pts[4][0], pts[4][1], pts[9][0], pts[9][1], LINE_CREASE)   # 糊胶三角
+            else:
+                pts = [(a + 0.006 * W, H), (a + 0.17 * W, H + 0.455 * W),
+                       (a + 0.229 * W, H + 0.497 * W), (b - 0.524 * W, H + 0.497 * W),
+                       (b - 0.48 * W, H + 0.478 * W), (b - 0.006 * W, H)]
+            _add(g, a, H, b, H, LINE_CREASE)
+            bot += pts
+        bot.append((x4, H))
+        _poly(g, list(reversed(bot)), close=False)
+    else:
+        _end(g, xs, H, 1, [('rect', 0.5 * W, 1.0)] * 4, L)
+
+    g.notes.append('平顶手提盒：盖深 %.1f · 侧翼 %.1f · 提手孔 %s · 卡槽 %s · %s'
+                   % (lid, wing,
+                      ('%.1f×%.1f' % (hl, hw)) if hl >= 10.0 and hw >= 4.0 else '未开',
+                      ('2×%.1f×%.1f' % (sw, sh)) if sw >= 2.5 and sh >= 6.0 else '未开',
+                      '自动锁底（主翼 %.1f / 侧翼 %.1f）' % (0.63 * W, 0.497 * W)
+                      if detailed else '尺寸过小，底简化为平直翼'))
+
+
 # 参数化盒型库（可改长宽高/纸厚/糊口/插舌等，全图联动重算）。
 KIND_NAMES = {    'tube': '双插盒', 'rsc': '平口箱', 'mailer': '飞机盒',
     'hanger': '挂耳盒', 'lidbase': '天地盖盒', 'drawer': '抽屉盒',
@@ -1407,6 +1536,7 @@ KIND_NAMES = {    'tube': '双插盒', 'rsc': '平口箱', 'mailer': '飞机盒'
     'pillow': '枕头盒', 'gable': '手提盒',
     'fries': '薯条盒', 'cupholder': '杯托',
     'burger': '汉堡盒', 'cakebox': '蛋糕盒', 'takeout': '外卖手提盒',
+    'flattop': '平顶手提盒',
 }
 KIND_LIST = list(KIND_NAMES.keys())
 _BUILDERS = {
@@ -1419,4 +1549,5 @@ _BUILDERS = {
     'gluebottom': _gluebottom, 'pillow': _pillow, 'gable': _gable,
     'fries': _fries, 'cupholder': _cupholder,
     'burger': _burger, 'cakebox': _cakebox, 'takeout': _takeout,
+    'flattop': _flattop,
 }

@@ -11,10 +11,15 @@ y 向下，所以这里统一按 `y' = (MediaBox 顶 - y)` 翻转。不翻的话
 jasmine 五款内托，不翻 y 时刀线与图案整体错开一个盒高）。
 """
 import math
-from pypdf import PdfReader
-from pypdf.generic import ContentStream
 
 from core.dieline import Dieline, Seg, LINE_CUT, LINE_CREASE, self_check
+
+# 注意：pypdf 一定要在函数里导入，不能放模块顶层。
+# 它导入时要做一次 jbig2dec 的 PATH 扫描（这台机器上 550 次 stat、约 0.24s），
+# 加上自身模块量，实测 `import pypdf` 780~830ms。而本模块被 ui.plate_page /
+# core.clientdoc 在启动时就导入，放在顶层等于让每次启动都白白付掉这笔钱——
+# 用户只是要算个报价、根本没打开 PDF 的时候也一样。
+# 因此下面几处都是「用到 PDF 时才 import」。改回去会让启动慢将近 1 秒。
 
 DIE_WORDS = ['dao', 'die', 'cut', '刀', 'crease', 'fold', '折', 'glue', '糊', '粘', '模切']
 CREASE_WORDS = ['crease', 'fold', '压', '折', '痕']
@@ -81,6 +86,7 @@ class _Extractor:
         return (a*x+c*y+e, b*x+d*y+f)
 
     def extract(self, content, resources, depth=0):
+        from pypdf.generic import ContentStream     # 延迟导入：见文件头说明
         if depth > 8:
             return
         try:
@@ -259,6 +265,7 @@ def page_box(pg):
 
 def _extract_page(reader, pg):
     """把一页的内容流跑一遍，收刀线专色路径。"""
+    from pypdf.generic import ContentStream         # 延迟导入：见文件头说明
     ex = _Extractor(reader)
     res = pg.get('/Resources', {})
     cont = pg.get_contents()
@@ -281,6 +288,7 @@ def page_list(path):
     客户稿经常是多页的：封面、展开图、刀线图各一页，甚至一页画好几个盒。
     以前一律只读第 1 页，刀线在别的页上就永远打不开；现在先体检再让用户挑。
     """
+    from pypdf import PdfReader                       # 延迟导入：见文件头说明
     reader = PdfReader(path)
     out = []
     for i, pg in enumerate(reader.pages):
@@ -307,6 +315,7 @@ def import_dieline(path, min_len=0.4, page=0):
              合在一起会把各页刀线叠到同一个位置（12-03 实测「水清医疗」
              3 页各 202 段，合并后成了 264 段的一团，几何已经错了）。
     """
+    from pypdf import PdfReader                       # 延迟导入：见文件头说明
     reader = PdfReader(path)
     pages = reader.pages
     if not len(pages):

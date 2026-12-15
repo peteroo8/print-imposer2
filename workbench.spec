@@ -15,7 +15,8 @@ if os.path.isdir(EXTRA) and EXTRA not in sys.path:
 
 hidden = ['pypdf', 'PIL', 'PIL.Image', 'PIL.ImageDraw', 'PIL.ImageFilter',
           'ui.theme', 'ui.preview3d', 'core.fold3d', 'core.cf2out', 'core.quoteout',
-          'core.pdfart', 'core.clientdoc', 'ui.client_page', 'json', 're']
+          'core.pdfart', 'core.clientdoc', 'core.diecomplete', 'ui.client_page',
+          'json', 're']
 bins = []
 try:
     from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
