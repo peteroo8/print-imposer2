@@ -30,7 +30,7 @@ jobs:
       - name: Upload executable
         uses: actions/upload-artifact@v6
         with:
-          name: print-imposer-v3.3-windows
+          name: print-imposer-v3.4-windows
           path: dist/拼版设计工坊.exe
           if-no-files-found: error
           compression-level: 0

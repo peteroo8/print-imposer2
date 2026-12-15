@@ -29,7 +29,7 @@ PAGES = (
 )
 PAGE_TITLES = {k: t for k, t, _i, _h in PAGES}
 PAGE_HINTS = {k: h for k, _t, _i, h in PAGES}
-VERSION = 'v3.3'
+VERSION = 'v3.4'
 CUSTOM_ARTWORK_EXTENSIONS = {'.pdf', '.ai', '.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff'}
 
 
@@ -44,7 +44,7 @@ class NavItem(QPushButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip(label)
         self.setIconSize(QSize(17, 17))
-        self.setIcon(icons.icon(icon_name, theme.ACCENT, 17))
+        self.setIcon(icons.icon(icon_name, '#a9bac7', 17))
 
 
 class Workbench(QMainWindow):
@@ -62,12 +62,18 @@ class Workbench(QMainWindow):
         self.setFont(QFont('Microsoft YaHei', 10))
 
         central = QWidget()
-        root = QVBoxLayout(central)
+        root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        root.addWidget(self._build_topbar())
         self.nav_frame = self._build_nav()
-        root.addWidget(self.nav_frame)
+        root.addWidget(self.nav_frame, 0)
+
+        workspace = QWidget()
+        workspace.setObjectName('Workspace')
+        work_layout = QVBoxLayout(workspace)
+        work_layout.setContentsMargins(0, 0, 0, 0)
+        work_layout.setSpacing(0)
+        work_layout.addWidget(self._build_topbar())
 
         self.stack = QStackedWidget()
         self.stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
@@ -92,8 +98,9 @@ class Workbench(QMainWindow):
         }
         for page in (self.home, self.plate, self.impose, self.quote):
             self.stack.addWidget(page)
-        root.addWidget(self.stack, 1)
-        root.addWidget(self._build_statusbar())
+        work_layout.addWidget(self.stack, 1)
+        work_layout.addWidget(self._build_statusbar())
+        root.addWidget(workspace, 1)
         self.setCentralWidget(central)
 
         # 文件拖到窗口任意位置时显示明确的落点提示；导入由下面的事件过滤器统一处理。
@@ -131,31 +138,18 @@ class Workbench(QMainWindow):
     def _build_topbar(self):
         bar = QFrame()
         bar.setObjectName('TopBar')
-        bar.setFixedHeight(64)
+        bar.setFixedHeight(62)
         h = QHBoxLayout(bar)
-        h.setContentsMargins(24, 0, 24, 0)
-        h.setSpacing(10)
-        logo = QLabel()
-        logo.setPixmap(icons.pixmap('plate', '#ffffff', 24, badge=theme.ACCENT))
-        logo.setFixedSize(34, 34)
-        logo.setAlignment(Qt.AlignCenter)
-        h.addWidget(logo)
-        brand = QVBoxLayout()
-        brand.setContentsMargins(0, 0, 0, 0)
-        brand.setSpacing(0)
-        name = QLabel('拼版设计工坊')
-        name.setObjectName('BrandName')
-        sub = QLabel('PLATEFLOW  ·  PACKAGING PRODUCTION')
-        sub.setObjectName('BrandSub')
-        brand.addWidget(name)
-        brand.addWidget(sub)
-        h.addLayout(brand)
-        h.addStretch(1)
+        h.setContentsMargins(26, 0, 28, 0)
+        h.setSpacing(12)
         self.top_title = QLabel('项目')
         self.top_title.setObjectName('CrumbCur')
         h.addWidget(self.top_title)
-        h.addSpacing(12)
-        self.lbl_date = QLabel('本机工作区  ·  %s' % datetime.date.today().strftime('%Y.%m.%d'))
+        h.addStretch(1)
+        local = QLabel('本机工作区')
+        local.setObjectName('WorkspaceChip')
+        h.addWidget(local)
+        self.lbl_date = QLabel(datetime.date.today().strftime('%Y.%m.%d'))
         self.lbl_date.setObjectName('TopDate')
         h.addWidget(self.lbl_date)
         return bar
@@ -163,10 +157,35 @@ class Workbench(QMainWindow):
     def _build_nav(self):
         nav = QFrame()
         nav.setObjectName('StageBar')
-        nav.setFixedHeight(58)
-        row = QHBoxLayout(nav)
-        row.setContentsMargins(22, 8, 22, 8)
-        row.setSpacing(8)
+        nav.setFixedWidth(226)
+        nav.setAttribute(Qt.WA_StyledBackground, True)
+        row = QVBoxLayout(nav)
+        row.setContentsMargins(17, 20, 17, 18)
+        row.setSpacing(7)
+
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(4, 2, 0, 18)
+        brand_row.setSpacing(10)
+        logo = QLabel()
+        logo.setPixmap(icons.pixmap('plate', '#ffffff', 21, badge=theme.ACCENT))
+        logo.setFixedSize(38, 38)
+        logo.setAlignment(Qt.AlignCenter)
+        brand_row.addWidget(logo)
+        brand = QVBoxLayout()
+        brand.setContentsMargins(0, 0, 0, 0)
+        brand.setSpacing(1)
+        name = QLabel('拼版设计工坊')
+        name.setObjectName('BrandName')
+        sub = QLabel('PLATEFLOW STUDIO')
+        sub.setObjectName('BrandSub')
+        brand.addWidget(name)
+        brand.addWidget(sub)
+        brand_row.addLayout(brand, 1)
+        row.addLayout(brand_row)
+
+        section = QLabel('工作流程')
+        section.setObjectName('NavSection')
+        row.addWidget(section)
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
         for key, title, icon_name, _hint in PAGES:
@@ -174,11 +193,29 @@ class Workbench(QMainWindow):
             button.clicked.connect(lambda _checked=False, k=key: self.show_page(k))
             self.nav_group.addButton(button)
             setattr(self, 'nav_' + key, button)
-            row.addWidget(button, 1)
+            row.addWidget(button)
         # Compatibility alias for the former separate customer-artwork destination.
         self.nav_client = self.nav_plate
         self.nav_ai = None
-        row.addStretch(2)
+
+        row.addStretch(1)
+        footer = QFrame()
+        footer.setObjectName('SidebarFooter')
+        footer.setAttribute(Qt.WA_StyledBackground, True)
+        footer_layout = QVBoxLayout(footer)
+        footer_layout.setContentsMargins(12, 11, 12, 11)
+        footer_layout.setSpacing(5)
+        footer_title = QLabel('生产工作台')
+        footer_title.setObjectName('SidebarFooterTitle')
+        footer_note = QLabel('设计 · 拼版 · 报价')
+        footer_note.setObjectName('SidebarFooterNote')
+        footer_layout.addWidget(footer_title)
+        footer_layout.addWidget(footer_note)
+        row.addWidget(footer)
+        version = QLabel('%s  ·  数据保存在本机' % VERSION)
+        version.setObjectName('SidebarVersion')
+        version.setAlignment(Qt.AlignCenter)
+        row.addWidget(version)
         return nav
 
     def toggle_nav(self, collapsed=None):
@@ -299,6 +336,9 @@ class Workbench(QMainWindow):
                 self.plate.work_tabs.setCurrentIndex(0)
         self.stack.setCurrentWidget(self.page_map[key])
         getattr(self, 'nav_' + display_key).setChecked(True)
+        for nav_key, _title, icon_name, _hint in PAGES:
+            color = '#8ee0d1' if nav_key == display_key else '#a9bac7'
+            getattr(self, 'nav_' + nav_key).setIcon(icons.icon(icon_name, color, 17))
         self.top_title.setText('客户稿' if key == 'client' else PAGE_TITLES.get(key, key))
         self.notify(PAGE_HINTS.get(key, '查看客户稿件、识别刀线并预览成型效果'))
 
