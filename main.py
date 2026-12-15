@@ -29,7 +29,7 @@ PAGES = (
 )
 PAGE_TITLES = {k: t for k, t, _i, _h in PAGES}
 PAGE_HINTS = {k: h for k, _t, _i, h in PAGES}
-VERSION = 'v3.2'
+VERSION = 'v3.3'
 CUSTOM_ARTWORK_EXTENSIONS = {'.pdf', '.ai', '.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff'}
 
 
@@ -112,6 +112,16 @@ class Workbench(QMainWindow):
         self.drop_overlay.setGeometry(central.rect())
         self.drop_overlay.hide()
         for widget in self.findChildren(QWidget):
+            # Qt 只把文件拖放事件送给明确接受拖放的控件；让主工作区的各个页面和控件
+            # 都成为目标，避免只有客户稿/3D 页里的专用框能收到文件。
+            parent = widget.parentWidget()
+            inside_drop_target = isinstance(widget, ArtworkDropTarget)
+            while parent is not None and not inside_drop_target:
+                inside_drop_target = isinstance(parent, ArtworkDropTarget)
+                parent = parent.parentWidget()
+            if inside_drop_target:
+                continue
+            widget.setAcceptDrops(True)
             widget.installEventFilter(self)
 
         theme.center_combos(self)
