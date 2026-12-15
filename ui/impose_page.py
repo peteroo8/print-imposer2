@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QPushButton,
     QLineEdit, QComboBox, QGroupBox, QTableWidget, QTableWidgetItem,
     QHeaderView, QFileDialog, QMessageBox, QCheckBox, QSplitter,
-    QScrollArea, QFrame, QSizePolicy,
+    QScrollArea, QFrame, QSizePolicy, QToolButton, QMenu,
 )
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QDoubleValidator, QIntValidator
@@ -57,26 +57,30 @@ class ImposePage(QWidget):
             '需用纸张', '—', '张', 'violet', 'layers')
         for c in (self.stat_slots, self.stat_active, self.stat_util, self.stat_sheets):
             stats.addWidget(c, 1)
-        outer.addLayout(stats)
+        stats_host = QWidget(self)
+        stats_host.setLayout(stats)
+        stats_host.hide()
 
         body = QWidget()
-        root = QHBoxLayout(body)
+        root = QVBoxLayout(body)
         root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
         outer.addWidget(body, 1)
 
-        # ── 左：快速出图 + 可折叠高级选项 ──
-        left = QVBoxLayout()
-
-        quick = QGroupBox('快速出图')
-        qform = QFormLayout()
+        # ── 顶部任务条：尺寸、数量、纸张和主操作一眼可见 ──
+        quick = QGroupBox('本次任务')
+        quick_strip = QHBoxLayout()
+        quick_strip.setContentsMargins(10, 9, 10, 9)
+        quick_strip.setSpacing(12)
         self.ed_prod_w = QLineEdit('')
         self.ed_prod_w.setPlaceholderText('如 200')
         self.ed_prod_h = QLineEdit('')
         self.ed_prod_h.setPlaceholderText('如 120')
         self.ed_qty = QLineEdit('1000')
-        qform.addRow('产品长 (mm)', self.ed_prod_w)
-        qform.addRow('产品宽 (mm)', self.ed_prod_h)
-        qform.addRow('数量 (个)', self.ed_qty)
+        self.paper = QComboBox()
+        self.paper.addItems(list(PAPERS.keys()) + [SHEET_CUSTOM])
+        self.paper.setToolTip('选择常用纸张；自定义纸张与印刷参数在高级设置中')
+        self.paper.currentTextChanged.connect(self._on_paper_changed)
         self.ed_pw = QLineEdit('')
         self.ed_ph = QLineEdit('')
         self.ed_pw.setPlaceholderText('实际采购纸宽 mm')
@@ -88,8 +92,6 @@ class ImposePage(QWidget):
         for e in (self.ed_prod_w, self.ed_prod_h, self.ed_pw, self.ed_ph):
             e.setValidator(QDoubleValidator(0.1, 10000.0, 2, self))
         self.ed_qty.setValidator(QIntValidator(1, 2147483647, self))
-        qform.addRow('特殊纸宽 (mm)', self.ed_pw)
-        qform.addRow('特殊纸高 (mm)', self.ed_ph)
         for e in (self.ed_pw, self.ed_ph):
             e.textChanged.connect(self._on_custom_size)
         # 制版联动：勾选后不再手填尺寸，直接吃制版页当前盒型的展开尺寸并跟随改动
@@ -97,18 +99,15 @@ class ImposePage(QWidget):
         self.chk_use_plate.setToolTip('勾选后不用手填尺寸：用制版页当前盒型的展开尺寸拼版，\n'
                                       '制版页换盒型 / 改参数 / 手工编辑画板，这里都会自动重排')
         self.chk_use_plate.toggled.connect(self._on_link_toggled)
-        qform.addRow('制版联动', self.chk_use_plate)
         self.link_label = QLabel('未联动，手动输入尺寸')
         self.link_label.setStyleSheet('color:#888; font-size:11px;')
         self.link_label.setWordWrap(True)
-        qform.addRow('', self.link_label)
         # 印刷机匹配：叼口按机型预置；纸张下拉与比选表只列能上机的纸
         self.press = QComboBox()
         self.press.addItems(['不限'] + list(PRESSES.keys()))
         self.press.setToolTip('选定印刷机后：叼口宽度按机型预置，纸张只列出能上机的尺寸\n'
                               '（CD102：最大 720×1020；SM74：最大 530×740）')
         self.press.currentTextChanged.connect(self._on_press_changed)
-        qform.addRow('印刷机', self.press)
         # 排法：普通网格 / 插拼（相邻行 180° 调头，凹凸咬合，省纸）
         self.arrange = QComboBox()
         self.arrange.addItems(['普通排法', '插拼（自动调头）'])
@@ -116,25 +115,44 @@ class ImposePage(QWidget):
                                 '行距按刀线轮廓自动收紧，通常能多放 1~4 行；\n'
                                 '刀版顶部平整无凹凸时与普通排法相同，不会更差')
         self.arrange.currentTextChanged.connect(lambda _: self.recalc())
-        qform.addRow('排法', self.arrange)
         for e in (self.ed_prod_w, self.ed_prod_h, self.ed_qty):
             e.textChanged.connect(lambda _: self.recalc())
-        # 左栏给一个下限：太窄时提示文字贴边、「高级选项」被挤成一团；280 保证「跟随制版页盒型」与机型名不被截断
-        quick.setMinimumWidth(280)
-        # 高度只取内容所需：否则高级选项收起后，多出来的高度全给这个分组框，中间留一大块空白
-        quick.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
-        quick.setLayout(qform)
-        left.addWidget(quick)
+        def input_cell(label, widget, width):
+            cell = QWidget()
+            cell.setMinimumWidth(width)
+            cell.setMaximumWidth(width)
+            v = QVBoxLayout(cell)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(3)
+            caption = QLabel(label)
+            caption.setObjectName('InputCaption')
+            v.addWidget(caption)
+            v.addWidget(widget)
+            return cell
 
-        quick_btns = QHBoxLayout()
+        quick_strip.addWidget(input_cell('展开长 · mm', self.ed_prod_w, 124))
+        quick_strip.addWidget(input_cell('展开宽 · mm', self.ed_prod_h, 124))
+        quick_strip.addWidget(input_cell('生产数量 · 个', self.ed_qty, 124))
+        quick_strip.addWidget(input_cell('纸张规格', self.paper, 156))
+        link_cell = QWidget()
+        link_v = QVBoxLayout(link_cell)
+        link_v.setContentsMargins(2, 0, 2, 0)
+        link_v.setSpacing(2)
+        link_v.addWidget(self.chk_use_plate)
+        link_v.addWidget(self.link_label)
+        quick_strip.addWidget(link_cell, 1)
         self.btn_quick = QPushButton('生成拼版图')
         self.btn_quick.setProperty('Primary', True)
         self.btn_quick.clicked.connect(lambda: self.calc())
-        quick_btns.addWidget(self.btn_quick)
+        self.btn_quick.setMinimumWidth(135)
+        quick_strip.addWidget(self.btn_quick)
+        quick.setLayout(quick_strip)
+        quick.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        root.addWidget(quick)
+
         self.btn_export = QPushButton('输出拼版 PDF')
+        self.btn_export.setProperty('Primary', True)
         self.btn_export.clicked.connect(self.export)
-        quick_btns.addWidget(self.btn_export)
-        left.addLayout(quick_btns)
 
         self.btn_adv = QPushButton('高级选项（可选）')
         self.btn_adv.setIconSize(QSize(12, 12))
@@ -142,7 +160,7 @@ class ImposePage(QWidget):
         self.btn_adv.setCheckable(True)
         self.btn_adv.setChecked(False)
         self.btn_adv.toggled.connect(self._toggle_advanced)
-        left.addWidget(self.btn_adv)
+        root.addWidget(self.btn_adv)
 
         # 原有专业参数收进可折叠区：默认不体现，需要时再展开
         self.adv_panel = QWidget()
@@ -158,11 +176,10 @@ class ImposePage(QWidget):
 
         grp = QGroupBox('拼版参数')
         form = QFormLayout()
-        self.paper = QComboBox()
-        self.paper.addItems(list(PAPERS.keys()) + [SHEET_CUSTOM])
-        self.paper.setToolTip('纸张规格；选「自定义…」可以填自己裁切后的纸尺寸（宽×高，mm）')
-        self.paper.currentTextChanged.connect(self._on_paper_changed)
-        form.addRow('纸张', self.paper)
+        form.addRow('特殊纸宽 (mm)', self.ed_pw)
+        form.addRow('特殊纸高 (mm)', self.ed_ph)
+        form.addRow('印刷机', self.press)
+        form.addRow('排法', self.arrange)
         # 自定义纸尺寸已移到快速出图区；这里只保留标准纸选择和最小裁切按钮
         self.btn_minp = QPushButton('按这版裁到最小')
         self.btn_minp.setToolTip('按当前这版盒位把纸裁到最小：只留边距与叼口，宽高一次填好\n'
@@ -223,13 +240,13 @@ class ImposePage(QWidget):
         self.adv_panel.setVisible(False)
         scroll.setVisible(False)
         self.adv_scroll = scroll
-        left.addWidget(scroll, 1)
+        root.addWidget(scroll)
 
         self.sel_label = QLabel('点选盒位后可拖动微调；右键盒位可锁定/删除。')
         self.sel_label.setWordWrap(True)
         self.sel_label.setStyleSheet('color:#555; font-size:11px;')
-        left.addWidget(self.sel_label)
-        root.addLayout(left, 1)
+        self.sel_label.setMaximumHeight(28)
+        root.addWidget(self.sel_label)
 
         # ── 右：画板 + 比选表 ──
         right = QVBoxLayout()
@@ -237,14 +254,25 @@ class ImposePage(QWidget):
         canvas_bar.setContentsMargins(0, 0, 0, 0)
         canvas_bar.addWidget(QLabel('大版画板（滚轮缩放 · 拖拽平移 · 点选盒位拖动微调 · 右键菜单）'))
         canvas_bar.addStretch(1)
+        self.btn_export.setText('导出大版 PDF')
+        canvas_bar.addWidget(self.btn_export)
+        optimize_menu = QMenu(self)
+        optimize_menu.addAction('尝试插拼混拼（省纸）', self.use_nested_layout)
+        optimize_menu.addAction('切换到最省纸方案', self.use_cheapest_paper)
+        optimize_menu.addAction('恢复盒位自动位置', self.reset_positions)
+        self.btn_optimize = QToolButton()
+        self.btn_optimize.setText('排版优化')
+        self.btn_optimize.setPopupMode(QToolButton.InstantPopup)
+        self.btn_optimize.setMenu(optimize_menu)
+        canvas_bar.addWidget(self.btn_optimize)
         self.btn_reset = QPushButton('一键归位')
         self.btn_reset.setToolTip('所有盒位回到自动排布位置，并清除删除和锁定；保留排法本身的旋转/调头')
         self.btn_reset.clicked.connect(self.reset_positions)
-        canvas_bar.addWidget(self.btn_reset)
+        self.btn_reset.setParent(self); self.btn_reset.hide()
         self.btn_nest = QPushButton('一键插拼混拼')
         self.btn_nest.setToolTip('自动切换到插拼排法，清除手动行列、盒位偏移/删除/锁定及单独旋转；能多放盒位才采用，没有收益时恢复普通自动排布并提示')
         self.btn_nest.clicked.connect(self.use_nested_layout)
-        canvas_bar.addWidget(self.btn_nest)
+        self.btn_nest.setParent(self); self.btn_nest.hide()
         right.addLayout(canvas_bar)
         self.canvas = ImposeCanvas()
         self.canvas.on_select = self._on_select
@@ -258,7 +286,7 @@ class ImposePage(QWidget):
         self.btn_cheap = QPushButton('换最省纸')
         self.btn_cheap.setToolTip('按「单件用纸」最小换一张能上机的纸：大版留白太多时，一点就能看到排满的样子')
         self.btn_cheap.clicked.connect(self.use_cheapest_paper)
-        bar.addWidget(self.btn_cheap)
+        self.btn_cheap.setParent(self); self.btn_cheap.hide()
         right.addLayout(bar)
         self.table = QTableWidget()
         self.table.setColumnCount(7)
@@ -271,7 +299,7 @@ class ImposePage(QWidget):
         self.summary = QLabel('输入产品长宽后点「生成拼版图」；纸张与刀缝等可在「高级选项（可选）」里调整。')
         self.summary.setWordWrap(True)
         right.addWidget(self.summary)
-        root.addLayout(right, 4)
+        root.addLayout(right, 1)
 
         # 默认联动制版页：打开拼版页就按制版页当前盒型排好；要手动输尺寸再取消勾选
         self.chk_use_plate.setChecked(True)
@@ -1032,4 +1060,3 @@ def num_qty(e):
     except ValueError:
         return 0
     return value if value > 0 else 0
-

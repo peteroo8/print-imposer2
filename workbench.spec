@@ -52,7 +52,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='印刷制版工作台',
+    name='拼版设计工坊',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -66,4 +66,3 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
 )
-

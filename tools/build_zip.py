@@ -30,7 +30,7 @@ def sha(data):
 def main():
     parser = argparse.ArgumentParser(description='安全打包印刷制版工作台交付目录')
     parser.add_argument('root', help='交付目录根路径')
-    parser.add_argument('--exe', default='印刷制版工作台.exe', help='根目录中的程序文件名')
+    parser.add_argument('--exe', default='拼版设计工坊.exe', help='根目录中的程序文件名')
     parser.add_argument('--output', help='ZIP 输出路径；默认写在交付目录旁')
     args = parser.parse_args()
     root = os.path.abspath(args.root)
@@ -130,4 +130,3 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
-

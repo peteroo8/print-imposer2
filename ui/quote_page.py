@@ -91,36 +91,37 @@ class QuotePage(QWidget):
         self.ed_pp = QLineEdit('1')
         self.ed_pp.setValidator(QIntValidator(1, 50000, self))
         form.addRow('每版件数', self.ed_pp)
+        self.ed_waste = QLineEdit('5')
+        form.addRow('损耗 (%)', self.ed_waste)
 
+        extra_form = QFormLayout()
         self.sides = QComboBox()
         self.sides.addItem('单面', 1)
         self.sides.addItem('双面', 2)
-        form.addRow('印面', self.sides)
+        extra_form.addRow('印面', self.sides)
 
         self.colors = QComboBox()
         self.colors.addItem('单色', 1)
         self.colors.addItem('双色', 2)
         self.colors.addItem('四色 CMYK', 4)
         self.colors.addItem('四色+专色', 5)
-        form.addRow('每面色数', self.colors)
+        extra_form.addRow('每面色数', self.colors)
 
-        self.ed_waste = QLineEdit('5')
-        form.addRow('损耗 (%)', self.ed_waste)
         self.ed_color_rate = QLineEdit('')
         self.ed_color_rate.setPlaceholderText('请填，如 30')
-        form.addRow('色令价 (元/色令)', self.ed_color_rate)
+        extra_form.addRow('色令价 (元/色令)', self.ed_color_rate)
         self.ed_setup = QLineEdit('')
         self.ed_setup.setPlaceholderText('请填')
-        form.addRow('开机/制版费 (元)', self.ed_setup)
+        extra_form.addRow('开机/制版费 (元)', self.ed_setup)
         self.ed_die = QLineEdit('')
         self.ed_die.setPlaceholderText('请填')
-        form.addRow('刀模费 (元)', self.ed_die)
+        extra_form.addRow('刀模费 (元)', self.ed_die)
         self.ed_profit = QLineEdit('')
         self.ed_profit.setPlaceholderText('如 20')
-        form.addRow('利润率 (%)', self.ed_profit)
+        extra_form.addRow('利润率 (%)', self.ed_profit)
         self.ed_tax = QLineEdit('')
         self.ed_tax.setPlaceholderText('如 13，不填=0')
-        form.addRow('税率 (%)', self.ed_tax)
+        extra_form.addRow('税率 (%)', self.ed_tax)
 
         grp.setLayout(form)
         inner_lay.addWidget(grp)
@@ -143,7 +144,20 @@ class QuotePage(QWidget):
             row.addWidget(ed)
             pv.addLayout(row)
         proc.setLayout(pv)
-        inner_lay.addWidget(proc)
+        self.btn_more_costs = QPushButton('更多印刷费用与后道工艺')
+        self.btn_more_costs.setCheckable(True)
+        self.btn_more_costs.setChecked(False)
+        self.btn_more_costs.toggled.connect(self._toggle_cost_details)
+        self.cost_details = QWidget()
+        cost_layout = QVBoxLayout(self.cost_details)
+        cost_layout.setContentsMargins(0, 0, 0, 0)
+        print_grp = QGroupBox('印刷与利润参数')
+        print_grp.setLayout(extra_form)
+        cost_layout.addWidget(print_grp)
+        cost_layout.addWidget(proc)
+        self.cost_details.setVisible(False)
+        inner_lay.addWidget(self.btn_more_costs)
+        inner_lay.addWidget(self.cost_details)
 
         # 报价数字输入限定为非负数。空白仍可用于表示「未填」，由报价明细明确提示。
         for edit in (self.ed_ton, self.ed_waste, self.ed_color_rate,
@@ -186,6 +200,10 @@ class QuotePage(QWidget):
         self.summary.setWordWrap(True)
         right.addWidget(self.summary)
         root.addLayout(right, 2)
+
+    def _toggle_cost_details(self, show):
+        self.cost_details.setVisible(show)
+        self.btn_more_costs.setText('收起费用与工艺' if show else '更多印刷费用与后道工艺')
 
     def _n(self, e, d=0.0):
         try:
@@ -348,4 +366,3 @@ class QuotePage(QWidget):
         if QMessageBox.question(self, '导出完成', '报价单已保存：\n%s\n\n现在打开吗？' % path
                                 ) == QMessageBox.Yes:
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-
